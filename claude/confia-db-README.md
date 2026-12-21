@@ -1,6 +1,6 @@
 # Confía · base de datos v0
 
-Schema Supabase del data map v2.1 (`claude/confia-data-map-v2.md`). 30 tablas, 8 vistas. **Aplicado en `confia-prod` el 26 oct 2026 (0001–0018 + seed).** Los archivos 0001–0010 se perdieron y en prod solo quedaron registradas 0011–0018; el 13 nov 2026 se regeneró `0000_baseline.sql` desde el catálogo de prod, de modo que `0000 + 0011–0018 + seed` reconstruye la base completa (verificado con `supabase/tests/run_local.sh`: huella de catálogo idéntica a prod).
+Schema Supabase del data map v2.1 (`claude/confia-data-map-v2.md`) más la especificación del cliente (`claude/confia-cliente-spec-v1.md`, 0020). 31 tablas, 8 vistas. **Aplicado en `confia-prod` el 26 oct 2026 (0001–0018 + seed).** Los archivos 0001–0010 se perdieron y en prod solo quedaron registradas 0011–0018; el 13 nov 2026 se regeneró `0000_baseline.sql` desde el catálogo de prod, de modo que `0000 + 0011–0018 + seed` reconstruye la base completa (verificado con `supabase/tests/run_local.sh`: huella de catálogo idéntica a prod).
 
 ## Estructura
 
@@ -19,12 +19,15 @@ supabase/
     0017_revoke_public_execute.sql  funciones solo para service_role (+ is_staff para authenticated)
     0018_storage_buckets.sql    buckets kyc · pgr · job-photos (privados) · portfolio (público), 10 MB, solo imágenes/PDF
     0019_pro_categories_rate_specialty.sql  precio y especialidad por categoría que captura el bot de registro (provisional, §6b)
+    0020_exact_time_catalog.sql hora exacta (requests.requested_at) · bloques de disponibilidad · sin cola ni veto · slug y nombre público de la pro ·
+                                consentimiento del cliente · cuenta de la pro para propinas · zonas con ciudad · available_starts / catalog_pros (21 dic 2026)
   seed.sql                      zonas, categorías, servicios definitivos (26 oct), settings
   tests/
     run_local.sh                reconstruye todo en un Postgres local (0000 → 0011–0018 → seed) y imprime la huella del catálogo
     _supabase_stub.sql          roles, auth.uid(), storage.buckets… lo mínimo de la plataforma para correr sin Supabase
     schema_catalog.sql          snapshot del catálogo como texto; corre igual en prod y en local para compararlos
-    (smoke.sql, el ciclo completo onboarding → cierre → disputa, se perdió con 0001–0010; pendiente de rehacer)
+    smoke.sql                   tres pros ficticias verificadas: rejilla de horas, catálogo, despacho, solape, cancelación, relay (0020). Se revierte al final.
+                                (el smoke original onboarding → cierre → disputa se perdió con 0001–0010; pendiente de rehacer)
 ```
 
 ## Aplicar en Supabase
@@ -62,9 +65,11 @@ Buckets ya creados (0018). Falta solo: crear el primer usuario staff en Auth y h
 | Regla | Dónde |
 |---|---|
 | `pros.status = 'verificada'` solo con KYC + PGR vigente + 2 referencias + N fotos + 1 categoría | `trg_pro_status_gate` |
-| Un job nace solo de una `dispatch_offer` con `response = 'si'` **y** `client_response = 'si'` | `trg_job_insert` |
+| Un job nace solo de una `dispatch_offer` con `response = 'si'`; hora y duración salen de la solicitud y el servicio (0020: el cliente ya eligió o delegó antes de pedir, no hay veto) | `trg_job_insert`, `trg_job_times` |
+| Una pro no puede tener dos citas que se solapen en el tiempo, ni dos bloques de disponibilidad solapados | `jobs_no_overlap`, `availability_blocks_no_overlap` (exclusion, btree_gist) |
+| La clienta solo ve horas con alguna pro verificada, inscrita en el servicio, con bloque que cubre la duración y sin cita encima | `available_starts()` |
+| Al verificarse, la pro recibe `slug` único para su perfil público; el nombre público es "Ana R." | `trg_pro_slug`, `pro_public_name()` |
 | Promedio de las últimas 5 calificaciones < 4.2 → pro `suspendida` | `cron_quality_suspend` |
-| Máx. 1 chat abierto por pro; máx. `queue_max` en cola; el siguiente sube solo al cerrar | índice parcial + `trg_job_status_after` |
 | `listo` exige ≥1 foto; cliente califica → cerrado; garantía = cierre + 7 días | `trg_job_status`, `trg_rating_closes` |
 | Disputa solo dentro de garantía | `trg_job_status` |
 | Teléfonos y pedidos de llamada bloqueados en el relay | `relay_block_reason()` |
@@ -77,14 +82,17 @@ Buckets ya creados (0018). Falta solo: crear el primer usuario staff en Auth y h
 
 Los scripts (Supabase Edge Functions, `functions/`) son pegamento entre el webhook de WhatsApp y estas funciones/vistas. No guardan estado ni reglas de negocio: si falta una regla, es migración.
 
-- `dispatch_candidates(request_id)` → lista ordenada; el script inserta una `dispatch_offer` por turno.
+- `available_starts(zone_id, service_id, date[, pro_id])` → horas pedibles con nº de pros libres; alimenta la rejilla del bot y el catálogo.
+- `catalog_enabled(zone_id, service_id)` → si hay ≥ `catalog_min_pros` para ofrecer "Ver profesionales".
+- `catalog_pros(zone_id, service_id, date)` → tarjetas del catálogo ordenadas (disponibles primero, nuevas intercaladas 1 de 3, rating, respuesta). Sin foto de rostro.
+- `dispatch_candidates(request_id)` → lista ordenada (preferida primero, misma rotación de nuevas); el script inserta una `dispatch_offer` por turno.
 - `answer_offer(offer_id, texto)` → parsea sí/no/variantes de la pro; devuelve `si` · `no` · `invalida`.
 - `pro_card` (vista) → lo que va en la tarjeta al cliente: foto, sello, rating, 3 fotos.
 - `answer_offer_client(offer_id, texto)` → `si` · `otra` · null (re-preguntar). Con `otra`, el script sigue el despacho y avisa a la pro "no se concretó".
 - `requests.preferred_pro_id` → pedir por nombre; `dispatch_candidates` la pone primera si cumple.
 - `qc_due` (vista) → trabajos cerrados de pros nuevas pendientes de llamada de QC.
 - `request_is_sameday(request_id)` y `settings.dispatch_*` → qué tiempos aplicar en la espera.
-- `alternative_slots(request_id)` → franjas de los próximos 3 días con alguna pro libre, para ofrecer cuando nadie acepta.
+- `alternative_slots(request_id)` → hasta 6 horas de los próximos 3 días con alguna pro libre, las más cercanas a la pedida primero.
 - `resolve_job_for_message(channel, line, external_id)` → a qué job va un mensaje entrante y si debe bloquearse.
 - `relay_block_reason(texto)` → `telefono` · `llamada` · null.
 - `verification_checklist` → qué le falta a la pro (mensaje de checklist).
