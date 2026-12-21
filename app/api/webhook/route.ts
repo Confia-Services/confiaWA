@@ -1,11 +1,19 @@
 import { NextRequest } from 'next/server'
-import { sendMessage } from '@/lib/whatsapp'
+import { sendMessage, verifySignature, lineForPhoneId, type Line } from '@/lib/whatsapp'
 import {
   getConversation,
   createConversation,
   updateConversation,
+  getActiveCategories,
+  getActiveZones,
+  recordEvent,
+  markEventProcessed,
+  findProIdByPhone,
+  cedulaTaken,
   insertPro,
+  RegistrationError,
   type Conversation,
+  type MenuOption,
   type Step,
 } from '@/lib/supabase'
 
@@ -18,17 +26,50 @@ type DisplayData = {
   cedula: string | null
 }
 
+// Examples shown when asking for a specialty, keyed by category slug. Optional: unknown slugs get a generic hint.
 const SPECIALTY_EXAMPLES: Record<string, string> = {
-  'Masaje': 'relajante, deportivo, piedras calientes',
-  'Depilación y estética': 'cera, depilación facial, tratamientos',
-  'Maquillaje': 'novias, artístico, natural',
-  'Barbería': 'fade, lineups, afeitado clásico',
-  'Peluquería': 'coloración, keratina, corte',
-  'Uñas': 'gel, acrílico, nail art',
+  masaje: 'relajante, deportivo, piedras calientes',
+  depilacion: 'cera, depilación facial, tratamientos',
+  maquillaje: 'novias, artístico, natural',
+  barberia: 'fade, lineups, afeitado clásico',
+  peluqueria: 'coloración, keratina, corte',
+  unas: 'gel, acrílico, nail art',
+}
+
+const KEYCAPS = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣', '9️⃣', '🔟']
+
+/** Renders a numbered list the user answers with a number. */
+function numbered(options: MenuOption[]): string {
+  return options.map((o, i) => `${KEYCAPS[i] ?? `${i + 1}.`} ${o.name}`).join('\n')
+}
+
+/** Resolves a numeric answer against the menu the user was shown. */
+function pick(options: MenuOption[], text: string): MenuOption | null {
+  if (!/^\d{1,2}$/.test(text)) return null
+  return options[parseInt(text, 10) - 1] ?? null
+}
+
+function displaySpecialty(s: string | null): string {
+  return !s || s.toLowerCase() === 'ninguna' ? 'Ninguna' : s
+}
+
+function formatCedula(cedula: string): string {
+  return `${cedula.slice(0, 3)}-${cedula.slice(3, 10)}-${cedula.slice(10)}`
+}
+
+function parseCedula(text: string): string | null {
+  const digits = text.replace(/\D/g, '')
+  return digits.length === 11 ? digits : null
+}
+
+function parsePrice(text: string): string | null {
+  const cleaned = text.replace(/[^\d.]/g, '')
+  const num = parseFloat(cleaned)
+  return isNaN(num) || num <= 0 ? null : cleaned
 }
 
 const MSG = {
-  welcome: `Bienvenido a Confía, servicios a domicilio en Santo Domingo.
+  welcome: `Bienvenido a Confía, servicios a domicilio.
 
 ¿Qué desea hacer?
 1️⃣ Registrarme como profesional
@@ -40,26 +81,22 @@ const MSG = {
 
 Si desea registrarse como profesional, escriba 1.`,
 
-  professionMenu: `¿Cuál es su servicio principal?
+  clientesLine: `Hola, gracias por escribir a Confía. La solicitud de servicios por este número estará disponible próximamente. Le avisaremos en cuanto esté lista.`,
 
-1️⃣ Masaje
-2️⃣ Depilación y estética
-3️⃣ Maquillaje
-4️⃣ Barbería
-5️⃣ Peluquería
-6️⃣ Uñas`,
+  noCategories: `En este momento no estamos recibiendo registros nuevos. Le avisaremos cuando abramos inscripciones.`,
 
-  professionFallback: `Responda con el número correspondiente a su servicio:
+  noZones: `En este momento no tenemos zonas abiertas para registro. Le avisaremos cuando abramos inscripciones.`,
 
-1️⃣ Masaje
-2️⃣ Depilación y estética
-3️⃣ Maquillaje
-4️⃣ Barbería
-5️⃣ Peluquería
-6️⃣ Uñas`,
+  professionMenu: (cats: MenuOption[]) => `¿Cuál es su servicio principal?
 
-  askSpecialty: (service: string | null) => {
-    const examples = SPECIALTY_EXAMPLES[service ?? ''] ?? 'masajes, coloración, uñas gel'
+${numbered(cats)}`,
+
+  professionFallback: (cats: MenuOption[]) => `Responda con el número correspondiente a su servicio:
+
+${numbered(cats)}`,
+
+  askSpecialty: (slug: string | null) => {
+    const examples = SPECIALTY_EXAMPLES[slug ?? ''] ?? 'masajes, coloración, uñas gel'
     return `¿Tiene alguna especialidad? Escríbala brevemente (ej. ${examples}) o escriba ninguna.`
   },
 
@@ -73,30 +110,26 @@ Si desea registrarse como profesional, escriba 1.`,
 
   nameFallback: `Por favor escriba su nombre completo.`,
 
-  askZone: `¿En qué zona de Santo Domingo ofrece sus servicios?
+  askZone: (zones: MenuOption[]) => `¿En qué zona ofrece sus servicios?
 
-1️⃣ Naco
-2️⃣ Piantini
-3️⃣ Gazcue
-4️⃣ Bella Vista`,
+${numbered(zones)}`,
 
-  zoneFallback: `Responda con el número de su zona:
+  zoneFallback: (zones: MenuOption[]) => `Responda con el número de su zona:
 
-1️⃣ Naco
-2️⃣ Piantini
-3️⃣ Gazcue
-4️⃣ Bella Vista`,
+${numbered(zones)}`,
 
   askCedula: `Escriba su número de cédula dominicana (11 dígitos, ejemplo: 00100000000 o 001-0000000-0).`,
 
   cedulaFallback: `La cédula debe tener 11 dígitos. Escríbala sin guiones o con guiones (ejemplo: 00100000000 o 001-0000000-0).`,
+
+  cedulaTaken: `Esa cédula ya está registrada en Confía con otro número de teléfono. Si es la suya, escriba a nuestro equipo para actualizar su registro. Si fue un error, escriba la cédula correcta.`,
 
   confirm: (d: DisplayData) =>
     `Verifique sus datos:
 
 Nombre: ${d.name ?? '—'}
 Servicio: ${d.service ?? '—'}
-Especialidad: ${d.specialty ?? 'Ninguna'}
+Especialidad: ${displaySpecialty(d.specialty)}
 Precio por servicio: RD$${d.rate ?? '—'}
 Zona: ${d.zone ?? '—'}
 Cédula: ${d.cedula ? formatCedula(d.cedula) : '—'}
@@ -114,28 +147,20 @@ Cédula: ${d.cedula ? formatCedula(d.cedula) : '—'}
 
   askEditName: `Escriba su nombre correcto.`,
 
-  askEditService: `¿Cuál es su servicio correcto?
+  askEditService: (cats: MenuOption[]) => `¿Cuál es su servicio correcto?
 
-1️⃣ Masaje
-2️⃣ Depilación y estética
-3️⃣ Maquillaje
-4️⃣ Barbería
-5️⃣ Peluquería
-6️⃣ Uñas`,
+${numbered(cats)}`,
 
-  askEditSpecialty: (service: string | null) => {
-    const examples = SPECIALTY_EXAMPLES[service ?? ''] ?? 'masajes, coloración, uñas gel'
+  askEditSpecialty: (slug: string | null) => {
+    const examples = SPECIALTY_EXAMPLES[slug ?? ''] ?? 'masajes, coloración, uñas gel'
     return `Escriba su especialidad correcta (ej. ${examples}) o escriba ninguna.`
   },
 
   askEditPrice: `Escriba su precio correcto en pesos dominicanos (solo el número).`,
 
-  askEditZone: `¿Cuál es su zona correcta?
+  askEditZone: (zones: MenuOption[]) => `¿Cuál es su zona correcta?
 
-1️⃣ Naco
-2️⃣ Piantini
-3️⃣ Gazcue
-4️⃣ Bella Vista`,
+${numbered(zones)}`,
 
   askEditCedula: `Escriba su cédula correcta (11 dígitos, ejemplo: 00100000000 o 001-0000000-0).`,
 
@@ -144,7 +169,7 @@ Cédula: ${d.cedula ? formatCedula(d.cedula) : '—'}
 
 Nombre: ${d.name}
 Servicio: ${d.service}
-Especialidad: ${d.specialty ?? 'Ninguna'}
+Especialidad: ${displaySpecialty(d.specialty)}
 Precio por servicio: RD$${d.rate}
 Zona: ${d.zone}
 Cédula: ${d.cedula ? formatCedula(d.cedula) : '—'}
@@ -155,240 +180,250 @@ Le contactaremos en los próximos días.`,
 
 Si tiene alguna duda, comuníquese con nuestro equipo.`,
 
+  registrationFailed: `No pudimos guardar su registro en este momento. Por favor responda 1 para intentarlo de nuevo en unos minutos.`,
+
   nonText: `Solo procesamos mensajes de texto. Por favor escriba su respuesta.`,
 
   error: `Hubo un problema procesando su mensaje. Por favor intente de nuevo.`,
 }
 
-const PROFESSIONS: Record<string, string> = {
-  '1': 'Masaje',
-  '2': 'Depilación y estética',
-  '3': 'Maquillaje',
-  '4': 'Barbería',
-  '5': 'Peluquería',
-  '6': 'Uñas',
+// ---------------------------------------------------------------------------
+// Step handlers (pros line)
+// ---------------------------------------------------------------------------
+
+type Ctx = { line: Line; phone: string; text: string; conv: Conversation }
+
+/** Loads the category menu, stores it in the session and asks. Returns false if there is nothing to offer. */
+async function askCategory(c: Ctx, step: Step, prompt: (cats: MenuOption[]) => string): Promise<boolean> {
+  const cats = await getActiveCategories()
+  if (cats.length === 0) {
+    await sendMessage(c.phone, MSG.noCategories, c.line)
+    return false
+  }
+  await updateConversation(c.line, c.phone, step, { menu: cats })
+  await sendMessage(c.phone, prompt(cats), c.line)
+  return true
 }
 
-const ZONES: Record<string, string> = {
-  '1': 'Naco',
-  '2': 'Piantini',
-  '3': 'Gazcue',
-  '4': 'Bella Vista',
+async function askZone(c: Ctx, step: Step, prompt: (zones: MenuOption[]) => string): Promise<boolean> {
+  const zones = await getActiveZones()
+  if (zones.length === 0) {
+    await sendMessage(c.phone, MSG.noZones, c.line)
+    return false
+  }
+  await updateConversation(c.line, c.phone, step, { menu: zones })
+  await sendMessage(c.phone, prompt(zones), c.line)
+  return true
 }
 
-async function handleMenu(phone: string, text: string) {
-  if (text === '1') {
-    await updateConversation(phone, 'PROFESSION')
-    await sendMessage(phone, MSG.professionMenu)
-  } else if (text === '2') {
-    await sendMessage(phone, MSG.ordersComingSoon)
+async function handleMenu(c: Ctx) {
+  if (c.text === '1') {
+    await askCategory(c, 'PROFESSION', MSG.professionMenu)
+  } else if (c.text === '2') {
+    await sendMessage(c.phone, MSG.ordersComingSoon, c.line)
   } else {
-    await sendMessage(phone, MSG.menuFallback)
+    await sendMessage(c.phone, MSG.menuFallback, c.line)
   }
 }
 
-async function handleProfession(phone: string, text: string) {
-  const service = PROFESSIONS[text]
-  if (!service) {
-    await sendMessage(phone, MSG.professionFallback)
+async function handleProfession(c: Ctx) {
+  const cat = pick(c.conv.menu, c.text)
+  if (!cat) {
+    await sendMessage(c.phone, MSG.professionFallback(c.conv.menu), c.line)
     return
   }
-  await updateConversation(phone, 'SPECIALTY', { service })
-  await sendMessage(phone, MSG.askSpecialty(service))
+  await updateConversation(c.line, c.phone, 'SPECIALTY', { service: cat.name, category_id: cat.id, menu: [] })
+  await sendMessage(c.phone, MSG.askSpecialty(cat.slug), c.line)
 }
 
-async function handleSpecialty(phone: string, text: string, conv: Conversation) {
-  if (text.length < 2) {
-    await sendMessage(phone, MSG.specialtyFallback)
+async function handleSpecialty(c: Ctx) {
+  if (c.text.length < 2) {
+    await sendMessage(c.phone, MSG.specialtyFallback, c.line)
     return
   }
-  const specialty = text.toLowerCase() === 'ninguna' ? 'ninguna' : text
-  await updateConversation(phone, 'PRICE', { specialty })
-  await sendMessage(phone, MSG.askPrice)
+  const specialty = c.text.toLowerCase() === 'ninguna' ? 'ninguna' : c.text
+  await updateConversation(c.line, c.phone, 'PRICE', { specialty })
+  await sendMessage(c.phone, MSG.askPrice, c.line)
 }
 
-async function handlePrice(phone: string, text: string) {
-  const cleaned = text.replace(/[^\d.]/g, '')
-  const num = parseFloat(cleaned)
-  if (isNaN(num) || num <= 0) {
-    await sendMessage(phone, MSG.priceFallback)
+async function handlePrice(c: Ctx) {
+  const rate = parsePrice(c.text)
+  if (!rate) {
+    await sendMessage(c.phone, MSG.priceFallback, c.line)
     return
   }
-  await updateConversation(phone, 'NAME', { rate: cleaned })
-  await sendMessage(phone, MSG.askName)
+  await updateConversation(c.line, c.phone, 'NAME', { rate })
+  await sendMessage(c.phone, MSG.askName, c.line)
 }
 
-async function handleName(phone: string, text: string) {
-  if (text.length < 3) {
-    await sendMessage(phone, MSG.nameFallback)
+async function handleName(c: Ctx) {
+  if (c.text.length < 3) {
+    await sendMessage(c.phone, MSG.nameFallback, c.line)
     return
   }
-  await updateConversation(phone, 'ZONE', { name: text })
-  await sendMessage(phone, MSG.askZone)
+  await updateConversation(c.line, c.phone, 'NAME', { name: c.text })
+  await askZone(c, 'ZONE', MSG.askZone)
 }
 
-async function handleZone(phone: string, text: string) {
-  const zone = ZONES[text]
+async function handleZone(c: Ctx) {
+  const zone = pick(c.conv.menu, c.text)
   if (!zone) {
-    await sendMessage(phone, MSG.zoneFallback)
+    await sendMessage(c.phone, MSG.zoneFallback(c.conv.menu), c.line)
     return
   }
-  await updateConversation(phone, 'CEDULA', { zone })
-  await sendMessage(phone, MSG.askCedula)
+  await updateConversation(c.line, c.phone, 'CEDULA', { zone: zone.name, zone_id: zone.id, menu: [] })
+  await sendMessage(c.phone, MSG.askCedula, c.line)
 }
 
-function parseCedula(text: string): string | null {
-  const digits = text.replace(/\D/g, '')
-  if (digits.length !== 11) return null
-  return digits
-}
-
-function formatCedula(cedula: string): string {
-  return `${cedula.slice(0, 3)}-${cedula.slice(3, 10)}-${cedula.slice(10)}`
-}
-
-async function handleCedula(phone: string, text: string, conv: Conversation) {
-  const cedula = parseCedula(text)
+/** Shared by CEDULA and EDIT_CEDULA: validates format and uniqueness before accepting. */
+async function acceptCedula(c: Ctx): Promise<string | null> {
+  const cedula = parseCedula(c.text)
   if (!cedula) {
-    await sendMessage(phone, MSG.cedulaFallback)
-    return
+    await sendMessage(c.phone, MSG.cedulaFallback, c.line)
+    return null
   }
-  await updateConversation(phone, 'CONFIRM', { cedula })
-  await sendMessage(phone, MSG.confirm({ ...conv, cedula }))
+  if (await cedulaTaken(cedula, c.phone)) {
+    await sendMessage(c.phone, MSG.cedulaTaken, c.line)
+    return null
+  }
+  return cedula
 }
 
-async function handleConfirm(phone: string, text: string, conv: Conversation) {
-  if (text === '1') {
-    await insertPro(conv)
-    await updateConversation(phone, 'DONE')
-    await sendMessage(phone, MSG.done(conv))
-  } else if (text === '2') {
-    await updateConversation(phone, 'EDIT_NAME')
-    await sendMessage(phone, MSG.askEditName)
-  } else if (text === '3') {
-    await updateConversation(phone, 'EDIT_SERVICE')
-    await sendMessage(phone, MSG.askEditService)
-  } else if (text === '4') {
-    await updateConversation(phone, 'EDIT_SPECIALTY')
-    await sendMessage(phone, MSG.askEditSpecialty(conv.service))
-  } else if (text === '5') {
-    await updateConversation(phone, 'EDIT_PRICE')
-    await sendMessage(phone, MSG.askEditPrice)
-  } else if (text === '6') {
-    await updateConversation(phone, 'EDIT_ZONE')
-    await sendMessage(phone, MSG.askEditZone)
-  } else if (text === '7') {
-    await updateConversation(phone, 'EDIT_CEDULA')
-    await sendMessage(phone, MSG.askEditCedula)
-  } else if (text === '8') {
-    await updateConversation(phone, 'MENU', {
-      service: null, specialty: null, rate: null,
-      name: null, zone: null, cedula: null,
-    })
-    await sendMessage(phone, MSG.welcome)
-  } else {
-    await sendMessage(phone, MSG.confirmFallback)
+async function handleCedula(c: Ctx) {
+  const cedula = await acceptCedula(c)
+  if (!cedula) return
+  await updateConversation(c.line, c.phone, 'CONFIRM', { cedula })
+  await sendMessage(c.phone, MSG.confirm({ ...c.conv, cedula }), c.line)
+}
+
+async function handleConfirm(c: Ctx) {
+  const { line, phone, text, conv } = c
+  switch (text) {
+    case '1':
+      try {
+        await insertPro(conv)
+        await updateConversation(line, phone, 'DONE', { menu: [] })
+        await sendMessage(phone, MSG.done(conv), line)
+      } catch (err) {
+        if (err instanceof RegistrationError && err.reason === 'phone_taken') {
+          await updateConversation(line, phone, 'DONE', { menu: [] })
+          await sendMessage(phone, MSG.alreadyRegistered, line)
+        } else if (err instanceof RegistrationError && err.reason === 'cedula_taken') {
+          await updateConversation(line, phone, 'EDIT_CEDULA')
+          await sendMessage(phone, MSG.cedulaTaken, line)
+        } else {
+          console.error('handleConfirm: registration failed', err)
+          await sendMessage(phone, MSG.registrationFailed, line)
+        }
+      }
+      return
+    case '2':
+      await updateConversation(line, phone, 'EDIT_NAME')
+      await sendMessage(phone, MSG.askEditName, line)
+      return
+    case '3':
+      await askCategory(c, 'EDIT_SERVICE', MSG.askEditService)
+      return
+    case '4':
+      await updateConversation(line, phone, 'EDIT_SPECIALTY')
+      await sendMessage(phone, MSG.askEditSpecialty(slugOf(conv)), line)
+      return
+    case '5':
+      await updateConversation(line, phone, 'EDIT_PRICE')
+      await sendMessage(phone, MSG.askEditPrice, line)
+      return
+    case '6':
+      await askZone(c, 'EDIT_ZONE', MSG.askEditZone)
+      return
+    case '7':
+      await updateConversation(line, phone, 'EDIT_CEDULA')
+      await sendMessage(phone, MSG.askEditCedula, line)
+      return
+    case '8':
+      await updateConversation(line, phone, 'MENU', {
+        service: null, category_id: null, specialty: null, rate: null,
+        name: null, zone: null, zone_id: null, cedula: null, menu: [],
+      })
+      await sendMessage(phone, MSG.welcome, line)
+      return
+    default:
+      await sendMessage(phone, MSG.confirmFallback, line)
   }
 }
 
-async function handleEditName(phone: string, text: string, conv: Conversation) {
-  if (text.length < 3) {
-    await sendMessage(phone, MSG.nameFallback)
-    return
-  }
-  await updateConversation(phone, 'CONFIRM', { name: text })
-  await sendMessage(phone, MSG.confirm({ ...conv, name: text }))
+/** Category slug is not stored in context; derive it from the current menu or the service name. */
+function slugOf(conv: Conversation): string | null {
+  const fromMenu = conv.menu.find((m) => m.id === conv.categoryId)
+  return fromMenu?.slug ?? null
 }
 
-async function handleEditService(phone: string, text: string, conv: Conversation) {
-  const service = PROFESSIONS[text]
-  if (!service) {
-    await sendMessage(phone, MSG.professionFallback)
-    return
-  }
-  await updateConversation(phone, 'CONFIRM', { service })
-  await sendMessage(phone, MSG.confirm({ ...conv, service }))
+async function backToConfirm(c: Ctx, fields: Parameters<typeof updateConversation>[3], patch: Partial<DisplayData>) {
+  await updateConversation(c.line, c.phone, 'CONFIRM', fields)
+  await sendMessage(c.phone, MSG.confirm({ ...c.conv, ...patch }), c.line)
 }
 
-async function handleEditSpecialty(phone: string, text: string, conv: Conversation) {
-  if (text.length < 2) {
-    await sendMessage(phone, MSG.specialtyFallback)
-    return
-  }
-  const specialty = text.toLowerCase() === 'ninguna' ? 'ninguna' : text
-  await updateConversation(phone, 'CONFIRM', { specialty })
-  await sendMessage(phone, MSG.confirm({ ...conv, specialty }))
+async function handleEditName(c: Ctx) {
+  if (c.text.length < 3) return sendMessage(c.phone, MSG.nameFallback, c.line)
+  await backToConfirm(c, { name: c.text }, { name: c.text })
 }
 
-async function handleEditPrice(phone: string, text: string, conv: Conversation) {
-  const cleaned = text.replace(/[^\d.]/g, '')
-  const num = parseFloat(cleaned)
-  if (isNaN(num) || num <= 0) {
-    await sendMessage(phone, MSG.priceFallback)
-    return
-  }
-  await updateConversation(phone, 'CONFIRM', { rate: cleaned })
-  await sendMessage(phone, MSG.confirm({ ...conv, rate: cleaned }))
+async function handleEditService(c: Ctx) {
+  const cat = pick(c.conv.menu, c.text)
+  if (!cat) return sendMessage(c.phone, MSG.professionFallback(c.conv.menu), c.line)
+  await backToConfirm(c, { service: cat.name, category_id: cat.id, menu: [] }, { service: cat.name })
 }
 
-async function handleEditZone(phone: string, text: string, conv: Conversation) {
-  const zone = ZONES[text]
-  if (!zone) {
-    await sendMessage(phone, MSG.zoneFallback)
-    return
-  }
-  await updateConversation(phone, 'CONFIRM', { zone })
-  await sendMessage(phone, MSG.confirm({ ...conv, zone }))
+async function handleEditSpecialty(c: Ctx) {
+  if (c.text.length < 2) return sendMessage(c.phone, MSG.specialtyFallback, c.line)
+  const specialty = c.text.toLowerCase() === 'ninguna' ? 'ninguna' : c.text
+  await backToConfirm(c, { specialty }, { specialty })
 }
 
-async function handleEditCedula(phone: string, text: string, conv: Conversation) {
-  const cedula = parseCedula(text)
-  if (!cedula) {
-    await sendMessage(phone, MSG.cedulaFallback)
-    return
-  }
-  await updateConversation(phone, 'CONFIRM', { cedula })
-  await sendMessage(phone, MSG.confirm({ ...conv, cedula }))
+async function handleEditPrice(c: Ctx) {
+  const rate = parsePrice(c.text)
+  if (!rate) return sendMessage(c.phone, MSG.priceFallback, c.line)
+  await backToConfirm(c, { rate }, { rate })
 }
 
-async function handleDone(phone: string) {
-  await sendMessage(phone, MSG.alreadyRegistered)
+async function handleEditZone(c: Ctx) {
+  const zone = pick(c.conv.menu, c.text)
+  if (!zone) return sendMessage(c.phone, MSG.zoneFallback(c.conv.menu), c.line)
+  await backToConfirm(c, { zone: zone.name, zone_id: zone.id, menu: [] }, { zone: zone.name })
 }
 
-async function routeStep(step: Step, phone: string, text: string, conv: Conversation) {
-  switch (step) {
-    case 'MENU':
-      return handleMenu(phone, text)
-    case 'PROFESSION':
-      return handleProfession(phone, text)
-    case 'SPECIALTY':
-      return handleSpecialty(phone, text, conv)
-    case 'PRICE':
-      return handlePrice(phone, text)
-    case 'NAME':
-      return handleName(phone, text)
-    case 'ZONE':
-      return handleZone(phone, text)
-    case 'CEDULA':
-      return handleCedula(phone, text, conv)
-    case 'CONFIRM':
-      return handleConfirm(phone, text, conv)
-    case 'EDIT_NAME':
-      return handleEditName(phone, text, conv)
-    case 'EDIT_SERVICE':
-      return handleEditService(phone, text, conv)
-    case 'EDIT_SPECIALTY':
-      return handleEditSpecialty(phone, text, conv)
-    case 'EDIT_PRICE':
-      return handleEditPrice(phone, text, conv)
-    case 'EDIT_ZONE':
-      return handleEditZone(phone, text, conv)
-    case 'EDIT_CEDULA':
-      return handleEditCedula(phone, text, conv)
-    case 'DONE':
-      return handleDone(phone)
+async function handleEditCedula(c: Ctx) {
+  const cedula = await acceptCedula(c)
+  if (!cedula) return
+  await backToConfirm(c, { cedula }, { cedula })
+}
+
+async function handleDone(c: Ctx) {
+  await sendMessage(c.phone, MSG.alreadyRegistered, c.line)
+}
+
+async function routeStep(c: Ctx) {
+  switch (c.conv.step) {
+    case 'MENU': return handleMenu(c)
+    case 'PROFESSION': return handleProfession(c)
+    case 'SPECIALTY': return handleSpecialty(c)
+    case 'PRICE': return handlePrice(c)
+    case 'NAME': return handleName(c)
+    case 'ZONE': return handleZone(c)
+    case 'CEDULA': return handleCedula(c)
+    case 'CONFIRM': return handleConfirm(c)
+    case 'EDIT_NAME': return handleEditName(c)
+    case 'EDIT_SERVICE': return handleEditService(c)
+    case 'EDIT_SPECIALTY': return handleEditSpecialty(c)
+    case 'EDIT_PRICE': return handleEditPrice(c)
+    case 'EDIT_ZONE': return handleEditZone(c)
+    case 'EDIT_CEDULA': return handleEditCedula(c)
+    case 'DONE': return handleDone(c)
   }
 }
+
+// ---------------------------------------------------------------------------
+// Webhook
+// ---------------------------------------------------------------------------
 
 export async function GET(req: NextRequest) {
   const { searchParams } = req.nextUrl
@@ -396,48 +431,83 @@ export async function GET(req: NextRequest) {
   const token = searchParams.get('hub.verify_token')
   const challenge = searchParams.get('hub.challenge')
 
-  if (mode === 'subscribe' && token === process.env.WEBHOOK_VERIFY_TOKEN) {
+  if (mode === 'subscribe' && token === process.env.WHATSAPP_VERIFY_TOKEN) {
     console.log('webhook verified')
+    return new Response(challenge, { status: 200 })
+  }
+  if (mode === 'subscribe' && token && token === process.env.WEBHOOK_VERIFY_TOKEN) {
+    console.warn('[env] WEBHOOK_VERIFY_TOKEN is deprecated; rename it to WHATSAPP_VERIFY_TOKEN')
     return new Response(challenge, { status: 200 })
   }
   return new Response('Forbidden', { status: 403 })
 }
 
+type WaMessage = { id: string; from: string; type: string; text?: { body: string } }
+
 export async function POST(req: NextRequest) {
+  // Read the raw body first: the signature is computed over the exact bytes Meta sent.
+  const raw = await req.text()
+  if (!verifySignature(raw, req.headers.get('x-hub-signature-256'))) {
+    console.warn('webhook: invalid signature')
+    return new Response('Unauthorized', { status: 401 })
+  }
+
   let body: unknown
   try {
-    body = await req.json()
+    body = JSON.parse(raw)
   } catch {
     return new Response('Bad Request', { status: 400 })
   }
 
-  const entry = (body as any)?.entry?.[0]
-  const value = entry?.changes?.[0]?.value
-  if (!value?.messages) return new Response('OK', { status: 200 })
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const value = (body as any)?.entry?.[0]?.changes?.[0]?.value
+  // Delivery/read receipts arrive under value.statuses; nothing to do with them yet.
+  if (!value?.messages?.length) return new Response('OK', { status: 200 })
 
-  const message = value.messages[0]
-  const phone: string = message.from
+  const message = value.messages[0] as WaMessage
+  const phone = message.from
+  const line = lineForPhoneId(value?.metadata?.phone_number_id)
+
+  // Idempotency: Meta retries webhooks until it gets a 200. One message id, one reply.
+  if (message.id && !(await recordEvent(message.id, line, phone, body))) {
+    console.log(`webhook: duplicate message ${message.id} ignored`)
+    return new Response('OK', { status: 200 })
+  }
 
   try {
-    if (message.type !== 'text') {
-      await sendMessage(phone, MSG.nonText)
+    if (line === 'clientes') {
+      // The client flow is specified in claude/confia-cliente-spec-v1.md and is not built yet.
+      await sendMessage(phone, MSG.clientesLine, line)
       return new Response('OK', { status: 200 })
     }
 
-    const text = (message.text.body as string).trim()
+    if (message.type !== 'text') {
+      await sendMessage(phone, MSG.nonText, line)
+      return new Response('OK', { status: 200 })
+    }
+
+    const text = (message.text?.body ?? '').trim()
     if (!text) return new Response('OK', { status: 200 })
 
-    let conv = await getConversation(phone)
+    const conv = await getConversation(line, phone)
 
     if (!conv) {
-      conv = await createConversation(phone)
-      await sendMessage(phone, MSG.welcome)
+      // A pro whose session was lost (or who writes from a registered number) must not re-register.
+      if (await findProIdByPhone(phone)) {
+        await createConversation(line, phone, 'DONE')
+        await sendMessage(phone, MSG.alreadyRegistered, line)
+      } else {
+        await createConversation(line, phone)
+        await sendMessage(phone, MSG.welcome, line)
+      }
     } else {
-      await routeStep(conv.step, phone, text, conv)
+      await routeStep({ line, phone, text, conv })
     }
   } catch (err) {
     console.error('webhook error:', err)
-    try { await sendMessage(phone, MSG.error) } catch { /* silent */ }
+    try { await sendMessage(phone, MSG.error, line) } catch { /* silent */ }
+  } finally {
+    if (message.id) await markEventProcessed(message.id)
   }
 
   return new Response('OK', { status: 200 })

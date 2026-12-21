@@ -18,6 +18,7 @@ supabase/
     0016_security_hardening.sql vistas security_invoker · anon sin acceso a nada · search_path fijo
     0017_revoke_public_execute.sql  funciones solo para service_role (+ is_staff para authenticated)
     0018_storage_buckets.sql    buckets kyc · pgr · job-photos (privados) · portfolio (público), 10 MB, solo imágenes/PDF
+    0019_pro_categories_rate_specialty.sql  precio y especialidad por categoría que captura el bot de registro (provisional, §6b)
   seed.sql                      zonas, categorías, servicios definitivos (26 oct), settings
   tests/
     run_local.sh                reconstruye todo en un Postgres local (0000 → 0011–0018 → seed) y imprime la huella del catálogo
@@ -37,10 +38,11 @@ supabase db push          # aplica solo las migrations/ que falten
 
 La tabla `supabase_migrations.schema_migrations` lleva el registro; no re-aplicar a mano.
 
-`0000_baseline.sql` ya está aplicada en prod (es el esquema que dejaron 0001–0010). Antes del primer `db push` hay que registrarla sin ejecutarla, o la CLI intentará aplicarla y fallará:
+`0000_baseline.sql` ya está aplicada en prod (es el esquema que dejaron 0001–0010) y **registrada** en `schema_migrations` el 21 dic 2026, igual que `0019` (que se había aplicado a mano). `db push` ya no intentará re-aplicarlas. Si alguna vez hiciera falta repetir el registro:
 
 ```bash
 supabase migration repair --status applied 0000
+supabase migration repair --status applied 20261126000000
 ```
 
 ## Probar en local
