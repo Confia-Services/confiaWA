@@ -85,7 +85,7 @@ select vault.create_secret('<el mismo valor que DISPATCH_SECRET>', 'dispatch_sec
 
 Comprobación: un minuto después, `select * from net._http_response order by id desc limit 3;` debe mostrar respuestas 200 con `{"ok":true,…}`.
 
-**Una pro verificada con disponibilidad.** Ya hecho el 22 dic para la prueba: el teléfono de Victor está en la base como **Victor P.** (slug `victor-p`), verificada en Uñas (Manicure, Pedicure, Manicure + pedicure), zona Naco, con 3 fotos de portafolio de prueba y disponibilidad 9:00 am – 5:00 pm los cinco días siguientes. Para otra pro de prueba, el procedimiento es este. Hace falta un teléfono que haga de pro. Hoy la verificación completa (KYC, PGR, referencias, portafolio) es trabajo del equipo y no está automatizada, así que para la prueba se marca a mano. Primero el teléfono de la pro escribe a la línea Pros y se registra con el flujo del 1 (así queda en `pros` con su teléfono). Luego, en SQL, sustituyendo el teléfono:
+**Una pro verificada con disponibilidad.** Hace falta un segundo teléfono (el de Victor, por ejemplo) que haga de pro. Hoy la verificación completa (KYC, PGR, referencias, portafolio) es trabajo del equipo y no está automatizada, así que para la prueba se marca a mano. Primero el teléfono de la pro escribe a la línea Pros y se registra con el flujo del 1 (así queda en `pros` con su teléfono). Luego, en SQL, sustituyendo el teléfono:
 
 ```sql
 -- la pro de prueba: Uñas en Naco, ofrece Manicure
