@@ -6,14 +6,18 @@ Para Javi y Victor. Responde a tres preguntas: **qué se construyó**, **cómo f
 
 ## 1. Sí se puede probar antes de fusionar
 
-Vercel crea un despliegue de previsualización por cada PR (`https://confiawa-git-claude-modest-goldberg-6r16k9-….vercel.app`; la URL exacta aparece en el PR #2, en el comentario de Vercel). Ese despliegue usa las mismas variables de entorno que producción si en Vercel están marcadas para *Preview* además de *Production*, y la misma base de datos `confia-prod`, que ya tiene las migraciones 0020–0025 aplicadas.
+Vercel crea un despliegue de previsualización por cada rama. La de esta rama es estable entre commits:
+
+`https://confia-wa-git-claude-modest-060d01-franciscos-projects-46e7e2b4.vercel.app`
+
+**Hoy esa URL está protegida con inicio de sesión de Vercel** (Deployment Protection): cualquier petición sin sesión recibe un 302 a `vercel.com/sso-api`, así que ni Meta ni un teléfono pueden usarla. Antes de probar en la preview, en el proyecto `confia-wa` de Vercel (cuenta de Franco) → Settings → Deployment Protection → Vercel Authentication: desactivarla para Preview, o crear un *Protection Bypass for Automation* y añadir `?x-vercel-protection-bypass=<token>` a las URLs. Lo primero es más simple y se puede volver a activar al terminar. Ese despliegue usa las mismas variables de entorno que producción si en Vercel están marcadas para *Preview* además de *Production*, y la misma base de datos `confia-prod`, que ya tiene las migraciones 0020–0025 aplicadas.
 
 Hay dos formas de probar:
 
 | Opción | Qué hay que hacer | Para qué sirve |
 |---|---|---|
 | **A. Páginas del catálogo en la preview** | Abrir `https://<preview>/pros` y `https://<preview>/pro/<slug>` | Probar catálogo y perfil sin tocar Meta. No necesita cambiar nada. |
-| **B. Bots en la preview** | En Meta for Developers → WhatsApp → Configuración → Webhook, cambiar la *Callback URL* a `https://<preview>/api/webhook` (mismo verify token). Al terminar, volver a poner la URL de producción. | Probar los dos bots end-to-end con teléfonos reales sin fusionar. |
+| **B. Bots en la preview** | Quitar la protección (arriba). En Meta for Developers → WhatsApp → Configuración → Webhook, cambiar la *Callback URL* a `https://<preview>/api/webhook` (mismo verify token) y pulsar *Verificar y guardar*. Al terminar, volver a poner la URL de producción. | Probar los dos bots end-to-end con teléfonos reales sin fusionar. |
 | **C. Fusionar y probar en producción** | Fusionar PR #2 | Producción está vacía (0 clientas, 0 citas, 1 pro en onboarding): hoy *es* el entorno de prueba. Es lo más simple. |
 
 Recomendación: **A ahora mismo** para ver las páginas, y **C** para los bots, porque B obliga a cambiar el webhook dos veces y producción no tiene nada que proteger todavía. Si prefieres no fusionar hasta ver los bots en vivo, B funciona igual.
