@@ -37,3 +37,21 @@ test('verifySignature: valid, tampered, malformed, and skipped without a secret'
   delete process.env.WHATSAPP_APP_SECRET
   assert.equal(verifySignature(body, null), true, 'no secret configured → check skipped (warned once)')
 })
+
+test('one number for both audiences: lineForPhoneId routes everything to pros; two numbers split by phone id', async () => {
+  const { lineForPhoneId, singleNumber } = await import('../lib/whatsapp')
+  process.env.WHATSAPP_PHONE_ID_PROS = '111'
+  delete process.env.WHATSAPP_PHONE_ID_CLIENTES
+  assert.ok(singleNumber(), 'unset clientes id → one number')
+  assert.equal(lineForPhoneId('111'), 'pros')
+
+  process.env.WHATSAPP_PHONE_ID_CLIENTES = '111'
+  assert.ok(singleNumber(), 'same id in both → one number')
+  assert.equal(lineForPhoneId('111'), 'pros', 'the pro bot must still be reachable')
+
+  process.env.WHATSAPP_PHONE_ID_CLIENTES = '222'
+  assert.ok(!singleNumber())
+  assert.equal(lineForPhoneId('222'), 'clientes')
+  assert.equal(lineForPhoneId('111'), 'pros')
+  assert.equal(lineForPhoneId(undefined), 'pros')
+})

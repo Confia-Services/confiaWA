@@ -19,20 +19,27 @@ export type Button = { id: string; title: string }
 export type ListRow = { id: string; title: string; description?: string }
 export type ListSection = { title?: string; rows: ListRow[] }
 
+/**
+ * True while both audiences share one WhatsApp number: WHATSAPP_PHONE_ID_CLIENTES unset or equal to the pros id.
+ * Sending is unaffected (both lines post through the same number); the webhook then routes by sender instead of by number.
+ */
+export function singleNumber(): boolean {
+  const clientes = env.whatsappPhoneIdClientes()
+  return !clientes || clientes === env.whatsappPhoneIdPros()
+}
+
 function phoneIdFor(line: Line): string {
   if (line === 'clientes') {
     const id = env.whatsappPhoneIdClientes()
     if (id) return id
-    console.warn('[WA] WHATSAPP_PHONE_ID_CLIENTES is not set; sending through the pros line')
   }
   return env.whatsappPhoneIdPros()
 }
 
-/** Which line received a webhook payload, from the phone_number_id Meta puts in metadata. */
+/** Which line received a webhook payload, from the phone_number_id Meta puts in metadata. With one number, everything is 'pros'. */
 export function lineForPhoneId(phoneNumberId: string | undefined): Line {
-  const clientes = env.whatsappPhoneIdClientes()
-  if (phoneNumberId && clientes && phoneNumberId === clientes) return 'clientes'
-  return 'pros'
+  if (singleNumber()) return 'pros'
+  return phoneNumberId && phoneNumberId === env.whatsappPhoneIdClientes() ? 'clientes' : 'pros'
 }
 
 function clip(s: string, max: number): string {

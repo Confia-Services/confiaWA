@@ -28,6 +28,8 @@ Las de `.env.example`. Los nombres antiguos del primer despliegue siguen funcion
 | `WHATSAPP_PHONE_ID` | `WHATSAPP_PHONE_ID_PROS` |
 | `WEBHOOK_VERIFY_TOKEN` | `WHATSAPP_VERIFY_TOKEN` |
 
+**Un solo número (modo de arranque).** Si `WHATSAPP_PHONE_ID_CLIENTES` no está o es igual a `WHATSAPP_PHONE_ID_PROS`, las dos audiencias comparten el número y el webhook enruta por quién escribe: pro registrada → bot de la pro; clienta registrada o en registro → bot de la clienta; número nuevo → menú de bienvenida, donde «2 Solicitar un servicio» entra al registro de clienta y fija ese teléfono como clienta. Con dos números distintos vuelve el enrutamiento por número. `WHATSAPP_NUMBER_CLIENTES` es entonces el único número.
+
 `WHATSAPP_APP_SECRET` es nuevo: sin él, el webhook acepta cualquier POST y lo avisa en el log. Se saca de Meta for Developers → App → Configuración básica → App secret.
 
 Opcionales: `CATALOG_BASE_URL` (la URL pública de este mismo despliegue; sin ella el bot nunca ofrece "Ver profesionales"), `WHATSAPP_NUMBER_CLIENTES` (dígitos del número Clientes para los botones «Pedir con…» del catálogo; sin él las páginas salen sin botón) y `TEAM_ALERT_PHONE` (número que recibe por la línea de pros los avisos internos: pedido nuevo, cita confirmada, sin profesional, ayuda, cancelación tardía).

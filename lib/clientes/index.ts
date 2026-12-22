@@ -34,3 +34,9 @@ export function productionDeps(): BotDeps {
 export function clientBot(m: Incoming): Promise<void> {
   return handleClientMessage(m, productionDeps())
 }
+
+/** Whether this number already talks to the client bot: a registered client, or a client session in progress. */
+export async function isClient(waId: string): Promise<boolean> {
+  if (await supabaseClientDb.getSession(waId)) return true
+  return (await supabaseClientDb.findClientByWa(waId)) !== null
+}

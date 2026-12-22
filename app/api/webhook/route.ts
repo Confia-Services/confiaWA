@@ -1,11 +1,12 @@
 import { NextRequest } from 'next/server'
-import { sendMessage, verifySignature, lineForPhoneId, parseIncoming, isTextLike, type Line } from '@/lib/whatsapp'
-import { clientBot } from '@/lib/clientes'
+import { sendMessage, verifySignature, lineForPhoneId, parseIncoming, isTextLike, singleNumber, type Line } from '@/lib/whatsapp'
+import { clientBot, isClient } from '@/lib/clientes'
 import { proBot } from '@/lib/pros'
 import {
   getConversation,
   createConversation,
   updateConversation,
+  deleteConversation,
   getActiveCategories,
   getActiveZones,
   recordEvent,
@@ -483,6 +484,13 @@ export async function POST(req: NextRequest) {
     // Pros line. A registered pro (any status) gets the pro bot: offers, availability, relay, listo — lib/pros.
     if (await proBot(message)) return new Response('OK', { status: 200 })
 
+    // One number for both audiences: a known client (or one mid-registration) gets the client bot on this same number.
+    const single = singleNumber()
+    if (single && (await isClient(phone))) {
+      if (message.text || message.replyId || message.media || message.location) await clientBot(message)
+      return new Response('OK', { status: 200 })
+    }
+
     if (!isTextLike(message)) {
       // Someone registering sent media: the registration menus are text only.
       await sendMessage(phone, MSG.nonText, line)
@@ -496,6 +504,10 @@ export async function POST(req: NextRequest) {
     if (!conv) {
       await createConversation(line, phone)
       await sendMessage(phone, MSG.welcome, line)
+    } else if (single && conv.step === 'MENU' && text === '2') {
+      // "Solicitar un servicio" on the shared number: this phone is a client from now on (lib/clientes keeps its own session).
+      await deleteConversation(line, phone)
+      await clientBot(message)
     } else {
       await routeStep({ line, phone, text, conv })
     }

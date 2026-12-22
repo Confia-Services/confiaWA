@@ -12,7 +12,7 @@ Resultado de la sesión de diseño Javi ↔ Claude. Sustituye lo que CLAUDE.md �
 6. **Foto de rostro solo al confirmar.** El catálogo muestra trabajos, nombre de pila con inicial, sello, rating y trabajos cerrados. La cara aparece en la confirmación, por seguridad de la clienta (saber quién toca la puerta).
 7. **Relay solo para logística del día.** Llegada, portero, retraso. Teléfonos y llamadas bloqueados.
 8. **Zonas se abren por oferta.** Una zona aparece en el menú cuando tiene ≥ `catalog_min_pros` pros verificadas para al menos un servicio. Santiago de los Caballeros y Santo Domingo entran al modelo; cada zona lleva ciudad. Sectores concretos: pendiente de Javi/Victor.
-9. **Dos números de WhatsApp** (Confía Pros, Confía Clientes). Si solo hay uno al arrancar, la línea se distingue por `bot_sessions.party_type`, pero el diseño asume dos.
+9. **Dos números de WhatsApp** (Confía Pros, Confía Clientes). Decisión 22 dic 2026: se arranca con **uno solo**; el webhook enruta por remitente (pro registrada, clienta registrada, o menú 1/2 para un número nuevo) mientras `WHATSAPP_PHONE_ID_CLIENTES` esté vacío o sea igual al de pros. El diseño sigue asumiendo dos.
 10. **Tono:** tú, cercano, sin jerga. Confía habla como empresa. Lenguaje de intermediación: "te ponemos en contacto", "pagas directo a la profesional".
 
 ## 1. Parámetros (en `settings`, todos provisionales)
