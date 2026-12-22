@@ -23,6 +23,8 @@ export type NewMessage = {
 
 export type ReadyOutcome = 'ok' | 'no_photos' | 'not_open'
 export type DelayOutcome = 'ok' | 'overlap' | 'not_open'
+export type ProgressStep = 'en_camino' | 'llego'
+export type ProgressOutcome = 'ok' | 'already' | 'not_open'
 
 export interface RelayDb {
   /** The pro's open appointment (aceptado / activo), if any. */
@@ -34,6 +36,8 @@ export interface RelayDb {
   photoLinks(jobId: string): Promise<string[]>
   markReady(jobId: string): Promise<ReadyOutcome>
   delayJob(jobId: string, atIso: string): Promise<DelayOutcome>
+  /** Hito 7: the pro says en camino / llegué; stamps jobs.on_way_at / arrived_at. */
+  progress(jobId: string, step: ProgressStep): Promise<ProgressOutcome>
   setClientSession(waId: string, clientId: string, state: string, context: Record<string, unknown>): Promise<void>
 }
 
@@ -84,6 +88,11 @@ export const supabaseRelayDb: RelayDb = {
     const { data, error } = await supabase().rpc('pro_delay_job', { p_job: jobId, p_at: atIso })
     if (error) fail('delayJob', error)
     return data as DelayOutcome
+  },
+  async progress(jobId, step) {
+    const { data, error } = await supabase().rpc('pro_job_progress', { p_job: jobId, p_step: step })
+    if (error) fail('progress', error)
+    return data as ProgressOutcome
   },
 
   async setClientSession(waId, clientId, state, context) {

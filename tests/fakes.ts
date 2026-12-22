@@ -2,10 +2,11 @@
 // in a unit test. One FakeDb plays the three database interfaces so the pieces share state like they do in Supabase.
 
 import type { Button, ListSection, Incoming } from '../lib/whatsapp'
-import type { Address, Category, Client, ClientDb, DisputeOutcome, JobCard, NewRequest, OpenRequest, PayoutAccount, ProRef, Service, Session, SessionContext, Zone } from '../lib/clientes/db'
+import type { Address, Category, Client, ClientDb, DisputeOutcome, JobCard, LastOrder, NewRequest, OpenRequest, PayoutAccount, ProRef, Service, Session, SessionContext, Zone } from '../lib/clientes/db'
 import type { DispatchDb, NewOffer, PendingRequest, ProReply } from '../lib/despacho/db'
 import type { Block, PaymentStatus, ProDb, ProInfo, ProSession } from '../lib/pros/bot'
-import type { DelayOutcome, NewMessage, ReadyOutcome, RelayDb } from '../lib/relay/db'
+import type { DelayOutcome, NewMessage, ProgressOutcome, ProgressStep, ReadyOutcome, RelayDb } from '../lib/relay/db'
+import type { DueReminder, ReminderDb, ReminderKind } from '../lib/recordatorios/db'
 import type { MediaBridge } from '../lib/relay/relay'
 import type { BotDeps, Outbox } from '../lib/clientes/bot'
 import { handleClientMessage } from '../lib/clientes/bot'
@@ -92,6 +93,7 @@ type Offer = { id: string; requestId: string; proId: string; rank: number; sentA
 type Job = {
   id: string; requestId: string; proId: string; offerId: string; status: string; scheduledAt: string; durationMin: number; cancelledBy: string | null
   completedAt?: string | null; closedAt?: string | null; guaranteeUntil?: string | null
+  createdAt?: string; onWayAt?: string | null; arrivedAt?: string | null; reminderSentAt?: string | null; ratingReminderSentAt?: string | null
 }
 type Rating = { jobId: string; direction: 'cliente_a_pro' | 'pro_a_cliente'; score: number; comment: string | null }
 type Dispute = { jobId: string; openedBy: string; reason: string; status: string }
@@ -101,12 +103,13 @@ const YES = /^\s*(si|sí|s|ok|oka|okey|dale|voy|va|claro|de una|listo|acepto)\s*
 const NO = /^\s*(no|nel|no puedo|no voy|paso|nop|no gracias)\s*[!.]*\s*$/i
 const strip = (s: string) => s.replace(/[ÁÉÍÓÚáéíóú]/g, (c) => 'AEIOUaeiou'['ÁÉÍÓÚáéíóú'.indexOf(c)])
 
-export class FakeDb implements ClientDb, DispatchDb, ProDb, RelayDb {
+export class FakeDb implements ClientDb, DispatchDb, ProDb, RelayDb, ReminderDb {
   /** The clock the dispatch functions use (the SQL uses now()). */
   clock: () => Date = () => NOW
   settingsRows: Record<string, unknown> = {
     consent_version: '2026-12-v1', terms_url: '', catalog_min_pros: 3,
     offer_ttl_min: 5, dispatch_update_min: 10, dispatch_alt_min: 20, dispatch_escalate_min: 30, late_cancel_hours: 2, guarantee_days: 7,
+    cita_reminder_hours: 2, rating_reminder_hours: 12, client_close_hours: 24,
   }
   clients = new Map<string, Client>() // by waId
   sessions = new Map<string, Session>()
@@ -289,6 +292,68 @@ export class FakeDb implements ClientDb, DispatchDb, ProDb, RelayDb {
     j.scheduledAt = atIso
     return 'ok'
   }
+  async progress(jobId: string, step: ProgressStep): Promise<ProgressOutcome> {
+    const j = this.jobs.find((x) => x.id === jobId)
+    if (!j || !['aceptado', 'activo'].includes(j.status)) return 'not_open'
+    if (step === 'en_camino') {
+      if (j.onWayAt) return 'already'
+      j.onWayAt = this.nowIso()
+    } else {
+      if (j.arrivedAt) return 'already'
+      j.arrivedAt = this.nowIso(); j.onWayAt = j.onWayAt ?? j.arrivedAt
+    }
+    return 'ok'
+  }
+  async lastOrder(clientId: string): Promise<LastOrder | null> {
+    const j = this.jobs
+      .filter((x) => ['cerrado', 'en_disputa'].includes(x.status) && this.req(x.requestId).clientId === clientId)
+      .sort((a, b) => (b.closedAt ?? b.completedAt ?? b.scheduledAt).localeCompare(a.closedAt ?? a.completedAt ?? a.scheduledAt))[0]
+    if (!j) return null
+    const r = this.req(j.requestId)
+    const service = this.services.find((s) => s.id === r.serviceId)!
+    const zone = this.zoneRows.find((z) => z.id === r.zoneId)!
+    const addr = this.addressRows.find((a) => a.id === r.addressId)
+    const score = this.ratings.find((x) => x.jobId === j.id && x.direction === 'cliente_a_pro')?.score ?? 0
+    const pro = this.pros.find((p) => p.id === j.proId)
+    const bookable = pro && this.proInfo[pro.id]?.status === 'verificada' && score >= 4
+    return {
+      service, zoneId: zone.id, zoneName: zone.name, zoneSlug: zone.slug,
+      addressId: addr?.id ?? null, addressLine: addr?.line ?? null,
+      pro: bookable ? pro : null,
+    }
+  }
+  // reminders (0025) ------------------------------------------------------------------------------
+  /** Same rule as reminder_due_at(): N h before, never before 07:30 local → the evening before at 19:30. */
+  reminderDueAt(scheduledAt: string): number {
+    const hours = Number(this.settingsRows.cita_reminder_hours ?? 2)
+    const due = new Date(scheduledAt).getTime() - hours * 3600_000
+    const local = new Date(due - 4 * 3600_000)                       // Santo Domingo, fixed UTC-4
+    const minutes = local.getUTCHours() * 60 + local.getUTCMinutes()
+    if (minutes >= 7 * 60 + 30) return due
+    const day = local.toISOString().slice(0, 10)
+    return new Date(sd(addDaysIso(day, -1), '19:30')).getTime()
+  }
+  async due(): Promise<DueReminder[]> {
+    const now = this.now().getTime()
+    const out: DueReminder[] = []
+    const ratingH = Number(this.settingsRows.rating_reminder_hours ?? 12), closeH = Number(this.settingsRows.client_close_hours ?? 24)
+    for (const j of [...this.jobs].sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt))) {
+      const c = this.card(j)
+      const base = { jobId: j.id, scheduledAt: j.scheduledAt, serviceName: c.serviceName, proPhone: c.proPhone, proName: c.proName, clientWa: c.clientWa, clientName: c.clientName, addressLine: c.addressLine }
+      const due = this.reminderDueAt(j.scheduledAt)
+      if (['aceptado', 'activo'].includes(j.status) && !j.reminderSentAt && new Date(j.scheduledAt).getTime() > now && due <= now
+          && new Date(j.createdAt ?? 0).getTime() < due) out.push({ kind: 'cita', ...base })
+      if (j.status === 'esperando_cliente' && !j.ratingReminderSentAt && j.completedAt && !c.ratedByClient) {
+        const done = new Date(j.completedAt).getTime()
+        if (done + ratingH * 3600_000 <= now && done + closeH * 3600_000 > now) out.push({ kind: 'rating', ...base })
+      }
+    }
+    return out
+  }
+  async markSent(jobId: string, kind: ReminderKind) {
+    const j = this.jobs.find((x) => x.id === jobId)!
+    if (kind === 'cita') j.reminderSentAt = this.nowIso(); else j.ratingReminderSentAt = this.nowIso()
+  }
 
   // DispatchDb ----------------------------------------------------------------------------------
   async expireOffers() {
@@ -379,7 +444,7 @@ export class FakeDb implements ClientDb, DispatchDb, ProDb, RelayDb {
     const dur = this.services.find((s) => s.id === r.serviceId)!.durationMin
     const s = new Date(r.requestedAt!).getTime(), e = s + dur * 60_000
     if (this.jobs.some((j) => j.proId === proId && j.status !== 'cancelado' && new Date(j.scheduledAt).getTime() < e && new Date(j.scheduledAt).getTime() + j.durationMin * 60_000 > s)) return out('overlap')
-    const j: Job = { id: this.id('job'), requestId: r.id, proId, offerId: o.id, status: 'aceptado', scheduledAt: r.requestedAt!, durationMin: dur, cancelledBy: null }
+    const j: Job = { id: this.id('job'), requestId: r.id, proId, offerId: o.id, status: 'aceptado', scheduledAt: r.requestedAt!, durationMin: dur, cancelledBy: null, createdAt: this.nowIso() }
     this.jobs.push(j)
     r.status = 'asignada'; r.paused = false
     for (const x of this.offers) if (x.requestId === r.id && x.id !== o.id && x.response === null) x.response = 'sin_respuesta'
@@ -406,6 +471,7 @@ export class FakeDb implements ClientDb, DispatchDb, ProDb, RelayDb {
       completedAt: j.completedAt ?? null, closedAt: j.closedAt ?? null, guaranteeUntil: j.guaranteeUntil ?? null,
       ratedByClient: this.ratings.some((x) => x.jobId === j.id && x.direction === 'cliente_a_pro'),
       ratedByPro: this.ratings.some((x) => x.jobId === j.id && x.direction === 'pro_a_cliente'),
+      onWayAt: j.onWayAt ?? null, arrivedAt: j.arrivedAt ?? null,
     }
   }
   async setClientSession(waId: string, _clientId: string, state: string, context: Record<string, unknown>) {
@@ -471,6 +537,10 @@ export class FakeDb implements ClientDb, DispatchDb, ProDb, RelayDb {
     this.clients.set(waId, c)
     return c
   }
+}
+
+function addDaysIso(day: string, n: number): string {
+  return new Date(new Date(`${day}T00:00:00Z`).getTime() + n * 86400_000).toISOString().slice(0, 10)
 }
 
 /** Santo Domingo calendar date of an ISO instant (fixed UTC-4). */

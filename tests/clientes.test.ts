@@ -385,3 +385,72 @@ test('single-service category skips the service list and the price shows in the 
   assert.match(lastButtons(out)!.body, /Maquillaje de novia, RD\$5,000/)
   assert.equal(SVC_MANICURE.price, 700)
 })
+
+// Known client, second time (hito 7, §2.13) -----------------------------------------------------------------
+
+/** A closed manicure in Naco with Ana, rated `score`, so "Lo mismo de antes" has something to repeat. */
+function seedPastOrder(c: Conversation, score: number) {
+  const client = c.db.clients.get(c.from)!
+  c.db.addressRows.push({ id: 'addr-past', label: 'Casa', line: 'Av. Lope de Vega 29, apto 3A', zoneId: 'z-naco', zoneName: 'Naco' })
+  c.db.requests.push({
+    id: 'req-past', clientId: client.id, serviceId: 's-mani', zoneId: 'z-naco', addressId: 'addr-past', requestedAt: sd('2026-12-15', '10:00'),
+    notes: null, status: 'asignada', preferredProId: null, sourceRef: null, notifyWhenOpen: false, createdAt: '2026-12-14T12:00:00Z',
+    dispatchStartedAt: null, updateSentAt: null, altSentAt: null, paused: false,
+  })
+  c.db.jobs.push({
+    id: 'job-past', requestId: 'req-past', proId: 'p-ana', offerId: 'off-past', status: 'cerrado', scheduledAt: sd('2026-12-15', '10:00'), durationMin: 60,
+    cancelledBy: null, completedAt: '2026-12-15T15:00:00Z', closedAt: '2026-12-15T16:00:00Z', guaranteeUntil: '2026-12-22',
+  })
+  c.db.ratings.push({ jobId: 'job-past', direction: 'cliente_a_pro', score, comment: null })
+}
+
+test('known client with a past order: "Lo mismo de antes" prefills service, address and the pro she rated well', async () => {
+  const c = new Conversation('18090005575')
+  c.db.seedNacoTomorrow(); c.db.seedClient(c.from, 'Marta')
+  seedPastOrder(c, 5)
+
+  let out = await c.say('hola')
+  assert.equal(c.state, S.inicio)
+  assert.match(lastButtons(out)!.body, /¡Hola de nuevo, Marta! La última vez pediste Manicure con Ana R\. en Naco\./)
+  assert.deepEqual(buttonIds(out), ['start:repeat', 'start:other'])
+
+  out = await c.tap('start:repeat', 'Lo mismo de antes')
+  assert.match(bodies(out)[0], /Ana R\. otra vez, misma dirección\. Solo falta el día y la hora\./)
+  assert.equal(c.state, S.dia)
+  assert.equal(c.ctx.service_id, 's-mani')
+  assert.equal(c.ctx.address_id, 'addr-past')
+  assert.equal(c.ctx.preferred_pro_id, 'p-ana')
+  assert.equal(c.ctx.source_ref, 'repeat')
+
+  out = await c.tap('day:tomorrow')
+  // only Ana's hours (she works until 1:00 pm)
+  const hours = rowIds(out).filter((id) => id.startsWith('hour:'))
+  assert.ok(hours.length > 0 && hours.every((id) => id < `hour:${sd(TOMORROW, '13:00')}`), `hours filtered to Ana: ${hours.join(',')}`)
+  await c.tap(`hour:${sd(TOMORROW, '10:00')}`); await c.tap('notes:skip')
+  assert.equal(c.state, S.resumen)
+  await c.tap('order:go')
+  const r = c.db.requests.find((x) => x.id !== 'req-past')!
+  assert.equal(r.preferredProId, 'p-ana')
+  assert.equal(r.addressId, 'addr-past')
+  assert.equal(r.sourceRef, 'repeat')
+})
+
+test('known client: a pro rated 3 is not repeated; "Otro servicio" starts from the categories', async () => {
+  const c = new Conversation('18090005576')
+  c.db.seedNacoTomorrow(); c.db.seedClient(c.from, 'Marta')
+  seedPastOrder(c, 3)
+  let out = await c.say('hola')
+  assert.match(lastButtons(out)!.body, /pediste Manicure en Naco\./)
+  out = await c.tap('start:repeat')
+  assert.match(bodies(out)[0], /mismo servicio y misma dirección/)
+  assert.equal(c.ctx.preferred_pro_id, undefined)
+  assert.equal(c.state, S.dia)
+
+  const d = new Conversation('18090005577')
+  d.db.seedNacoTomorrow(); d.db.seedClient(d.from, 'Marta')
+  seedPastOrder(d, 5)
+  await d.say('hola')
+  out = await d.tap('start:other', 'Otro servicio')
+  assert.equal(d.state, S.categoria)
+  assert.equal(d.ctx.service_id, undefined)
+})

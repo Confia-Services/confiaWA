@@ -64,6 +64,9 @@ export type JobCard = {
   guaranteeUntil: string | null
   ratedByClient: boolean
   ratedByPro: boolean
+  /** Hito 7: when the pro said en camino / llegué (null until she does). */
+  onWayAt: string | null
+  arrivedAt: string | null
 }
 
 export interface DispatchDb {
@@ -133,6 +136,7 @@ type JobCardRow = {
   pro_rating_count: number | string; pro_jobs_closed: number | string
   client_id: string; client_wa: string | null; client_name: string; address_line: string | null; zone_name: string
   photos?: number; completed_at: string | null; closed_at: string | null; guarantee_until: string | null; rated_by_client?: boolean; rated_by_pro?: boolean
+  on_way_at?: string | null; arrived_at?: string | null
 }
 
 export function toJobCard(r: JobCardRow): JobCard {
@@ -144,6 +148,7 @@ export function toJobCard(r: JobCardRow): JobCard {
     clientId: r.client_id, clientWa: r.client_wa, clientName: r.client_name, addressLine: r.address_line, zoneName: r.zone_name,
     photos: Number(r.photos ?? 0), completedAt: r.completed_at, closedAt: r.closed_at, guaranteeUntil: r.guarantee_until,
     ratedByClient: !!r.rated_by_client, ratedByPro: !!r.rated_by_pro,
+    onWayAt: r.on_way_at ?? null, arrivedAt: r.arrived_at ?? null,
   }
 }
 

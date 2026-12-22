@@ -22,6 +22,13 @@ export type Address = { id: string; label: string; line: string; zoneId: string;
 export type ProRef = { id: string; slug: string; displayName: string; zoneId: string }
 export type Client = { id: string; firstName: string; consentAt: string | null }
 export type OpenRequest = { id: string; requestedAt: string | null; serviceName: string; status: string }
+/** Hito 7: what she ordered last time; `pro` only when she rated her 4–5 and the pro is still bookable. */
+export type LastOrder = {
+  service: Service
+  zoneId: string; zoneName: string; zoneSlug: string
+  addressId: string | null; addressLine: string | null
+  pro: ProRef | null
+}
 
 export type SessionContext = Record<string, unknown>
 export type Session = { state: string; context: SessionContext }
@@ -60,6 +67,8 @@ export interface ClientDb {
   /** Dates (YYYY-MM-DD) with at least one bookable start, from `from` for `days` days. */
   bookableDays(zoneId: string, serviceId: string, from: string, days: number, proId: string | null): Promise<string[]>
   createRequest(r: NewRequest): Promise<string>
+  /** Her most recent closed job, for "Lo mismo de la vez pasada" (§2.13). */
+  lastOrder(clientId: string): Promise<LastOrder | null>
   openRequest(clientId: string): Promise<OpenRequest | null>
   cancelRequest(requestId: string): Promise<boolean>
   /** The client's next confirmed appointment (aceptado / activo / esperando_cliente), if any. */
@@ -89,6 +98,15 @@ const LINE = 'clientes'
 
 function e164(waId: string): string {
   return waId.startsWith('+') ? waId : `+${waId}`
+}
+
+type LastOrderRow = {
+  job_id: string; closed_at: string | null
+  service_id: string; service_slug: string; service_name: string; price: string | number | null; duration_min: number | null; requires_advance_booking: boolean
+  category_id: string; category_name: string
+  zone_id: string; zone_name: string; zone_slug: string
+  address_id: string | null; address_line: string | null
+  pro_id: string | null; pro_slug: string | null; pro_name: string | null; pro_score: number | null
 }
 
 type ServiceRow = {
@@ -319,6 +337,22 @@ export const supabaseClientDb: ClientDb = {
       .single()
     if (error) fail('createRequest', error)
     return (data as { id: string }).id
+  },
+
+  async lastOrder(clientId) {
+    const { data, error } = await supabase().rpc('client_last_order', { p_client: clientId })
+    if (error) fail('lastOrder', error)
+    const r = (data as LastOrderRow[] | null)?.[0]
+    if (!r) return null
+    return {
+      service: {
+        id: r.service_id, slug: r.service_slug, name: r.service_name, categoryId: r.category_id, categoryName: r.category_name,
+        price: r.price === null ? null : Number(r.price), durationMin: r.duration_min ?? 60, requiresAdvance: !!r.requires_advance_booking,
+      },
+      zoneId: r.zone_id, zoneName: r.zone_name, zoneSlug: r.zone_slug,
+      addressId: r.address_id, addressLine: r.address_line,
+      pro: r.pro_id ? { id: r.pro_id, slug: r.pro_slug ?? '', displayName: r.pro_name ?? '', zoneId: r.zone_id } : null,
+    }
   },
 
   async openRequest(clientId) {

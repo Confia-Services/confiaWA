@@ -42,5 +42,8 @@ export const env = {
   // Name of the approved template that carries an offer to a pro outside the 24 h window (spec §6 `oferta_pro`).
   // Unset → the offer goes as interactive buttons, which Meta only delivers inside the 24 h window.
   templateOfertaPro: () => read(['WHATSAPP_TEMPLATE_OFERTA_PRO'], false),
+  // Reminders (hito 7, spec §6): `recordatorio_cita` (both lines) and `recordatorio_rating` (clientes). Unset → plain messages.
+  templateRecordatorioCita: () => read(['WHATSAPP_TEMPLATE_RECORDATORIO_CITA'], false),
+  templateRecordatorioRating: () => read(['WHATSAPP_TEMPLATE_RECORDATORIO_RATING'], false),
   templateLang: () => read(['WHATSAPP_TEMPLATE_LANG'], false) ?? 'es',
 }

@@ -7,6 +7,7 @@ Confía Services · bot de WhatsApp (Next.js 15 + Supabase).
 - `lib/clientes/` — bot del cliente (spec §2.1–2.12): `bot.ts` máquina de estados con botones y listas, `db.ts` acceso a Supabase detrás de una interfaz, `format.ts` fechas/horas/precios en español, `index.ts` cableado real.
 - `lib/despacho/` — despacho (spec §4): `dispatcher.ts` ofertas una a una, temporizadores, alternativas, escalado y confirmación; `db.ts` las funciones SQL de 0022 detrás de una interfaz; `index.ts` cableado real.
 - `lib/pros/` — lo que hace una pro registrada en su línea: responder sí/no a una oferta (`bot.ts` → despachador), declarar disponibilidad en texto libre (`availability.ts`), hablar con su clienta por el relay, mandar fotos del trabajo y `listo`, `voy tarde`, y calificar a la clienta al cerrar.
+- `lib/recordatorios/` — recordatorios de cita y de rating (hito 7): `reminders.ts` qué se manda y por qué línea, `db.ts` `reminders_due` / `reminder_mark_sent` detrás de una interfaz, `index.ts` cableado real; corre dentro del tick del despacho.
 - `lib/relay/` — relay y cierre (spec §2.10–2.12): `relay.ts` reenvío con nombre, bloqueo de teléfonos y llamadas, fotos del trabajo, `listo`, `voy tarde`; `db.ts` mensajes, fotos, `pro_mark_ready` / `pro_delay_job`; `index.ts` cableado real (descarga y re-subida de media entre líneas, fotos a Storage).
 - `lib/catalogo/` — páginas públicas (spec §3): `db.ts` lectura de solo campos públicos detrás de una interfaz, `ui.tsx` el markup de `/pros` y `/pro/{slug}` (React puro, probado con `react-dom/server`), `links.ts` el enlace `wa.me` con el texto que el bot reconoce.
 - `app/pros/page.tsx` y `app/pro/[slug]/page.tsx` — catálogo y perfil, server components sobre `lib/catalogo`. `app/globals.css` estilos móvil primero; el color de acento es el de la categoría (la C modular).
@@ -31,7 +32,7 @@ Las de `.env.example`. Los nombres antiguos del primer despliegue siguen funcion
 
 Opcionales: `CATALOG_BASE_URL` (la URL pública de este mismo despliegue; sin ella el bot nunca ofrece "Ver profesionales"), `WHATSAPP_NUMBER_CLIENTES` (dígitos del número Clientes para los botones «Pedir con…» del catálogo; sin él las páginas salen sin botón) y `TEAM_ALERT_PHONE` (número que recibe por la línea de pros los avisos internos: pedido nuevo, cita confirmada, sin profesional, ayuda, cancelación tardía).
 
-Despacho: `DISPATCH_SECRET` (obligatorio para que el tick funcione; cualquier cadena larga aleatoria, la misma que se guarda en Vault), `WHATSAPP_TEMPLATE_OFERTA_PRO` (nombre de la plantilla aprobada; sin ella la oferta va con botones y solo llega a pros que escribieron en las últimas 24 h) y `WHATSAPP_TEMPLATE_LANG` (`es` por defecto). Ver `claude/confia-plantillas-meta.md`.
+Despacho: `DISPATCH_SECRET` (obligatorio para que el tick funcione; cualquier cadena larga aleatoria, la misma que se guarda en Vault), `WHATSAPP_TEMPLATE_OFERTA_PRO` (nombre de la plantilla aprobada; sin ella la oferta va con botones y solo llega a pros que escribieron en las últimas 24 h), `WHATSAPP_TEMPLATE_RECORDATORIO_CITA` y `WHATSAPP_TEMPLATE_RECORDATORIO_RATING` (recordatorios, hito 7; sin ellas van como mensaje normal) y `WHATSAPP_TEMPLATE_LANG` (`es` por defecto). Ver `claude/confia-plantillas-meta.md`.
 
 ## Bot del cliente (hito 3)
 
@@ -54,9 +55,21 @@ Disponibilidad de la pro, en su línea y en texto libre: `disponible mañana 9 a
 
 Con la cita confirmada, lo que la clienta escribe en su línea llega a la pro en la suya con su nombre delante (`Laura: …`) y al revés (`Ana: …`); ninguna ve el número de la otra. Viajan texto, audios, videos, documentos, stickers y ubicación: la media se descarga de una línea y se sube a la otra (los ids de media son por número). Un mensaje con teléfono dominicano, una tira de 10+ dígitos o un pedido de llamada (`llámame`, `tu número`, `whatsapp`) se bloquea en ambos sentidos con un aviso al que lo escribió y queda registrado con `blocked_reason`. Todo mensaje queda en `messages` (se borra el contenido a los `message_retention_days`). El primer mensaje reenviado pasa el job de `aceptado` a `activo`.
 
-Comandos en la cita — clienta: `cita` (datos), `cancelar`, `ayuda`, `pedir`. Pro: `cita`, `ayuda`, `voy tarde, 3:30` (mueve la hora y se lo dice a la clienta; si solapa otra cita se le avisa), fotos del trabajo (se guardan en el bucket privado `job-photos/<job>/<msg>.jpg`, no se reenvían en vivo) y `listo`.
+Comandos en la cita — clienta: `cita` (datos), `cancelar`, `ayuda`, `pedir`. Pro: `cita`, `ayuda`, `en camino`, `llegué` (hito 7), `voy tarde, 3:30` (mueve la hora y se lo dice a la clienta; si solapa otra cita se le avisa), fotos del trabajo (se guardan en el bucket privado `job-photos/<job>/<msg>.jpg`, no se reenvían en vivo) y `listo`.
 
 `listo` exige al menos una foto (`pro_mark_ready`). Entonces la clienta recibe las fotos (URLs firmadas de 1 h) y la lista 1–5; la pro recibe la lista 1–5 sobre la clienta y después los botones Pagó / Tardó / No pagó (`ratings` dirección `pro_a_cliente`, `payment_records`; uso interno). La calificación de la clienta cierra el job (`cerrado`, garantía de `guarantee_days`); con 1 o 2 estrellas se avisa al equipo al momento. Luego comentario opcional (u Omitir). Si no califica en `client_close_hours` el cron cierra igual y la calificación se acepta después. Con el job cerrado y dentro de la garantía: `cuenta` da los datos de `pro_payout_accounts` de la pro y anota el monto que diga la clienta en `tips`; `problema` pide el motivo, abre la disputa (`open_dispute`, job `en_disputa`) y avisa al equipo. Pasada la garantía ninguna de las dos encuentra cita y el bot lo dice.
+
+## Clienta conocida, en camino y recordatorios (hito 7)
+
+**Segunda vez.** Si la clienta ya cerró una cita y escribe sin nada prellenado, el saludo trae dos botones: *Lo mismo de antes* y *Otro servicio*. "Lo mismo" rellena servicio, sector, dirección y la pro de la última vez (solo si la calificó con 4 o 5 y sigue verificada; `client_last_order`) y salta a día y hora, con las horas filtradas a esa pro. El pedido queda con `source_ref = repeat`. "Mis citas" no hace falta en v0: con una cita abierta el bot ya entra en ella (`cita`), y solo hay una cita a la vez por clienta.
+
+**En camino / llegué.** En la cita, la pro escribe `en camino` (o `voy en camino`, `saliendo`) y `llegué` (o `estoy aquí`, `estoy abajo`): la clienta recibe "Ana va en camino a tu cita de las 3:00 pm." / "Ana llegó." y `jobs.on_way_at` / `arrived_at` quedan marcados (`pro_job_progress`; puntualidad, uso interno). `cita` del lado de la clienta muestra el estado. No hay mapa ni ubicación en vivo: la pro no tiene app y seguir su ruta sería supervisar el trabajo (CLAUDE.md §7).
+
+**Recordatorios.** Van en el mismo tick que el despacho (`/api/dispatch/tick`, cada minuto; `reminders_due` / `reminder_mark_sent`):
+- Cita: `cita_reminder_hours` (2) antes de la hora, a las dos líneas ("Recordatorio: hoy 10:00 am tienes Manicure con Ana." / a la pro con la clienta y la dirección). Si cae antes de las 7:30 am, se manda la víspera a las 7:30 pm. Una cita reservada después de esa hora no recibe recordatorio.
+- Rating: `rating_reminder_hours` (12) después de `listo` si la clienta no calificó, con la lista 1–5; nunca pasadas las `client_close_hours`.
+
+Las dos salen casi siempre fuera de la ventana de 24 h, así que usan plantilla cuando está configurada: `WHATSAPP_TEMPLATE_RECORDATORIO_CITA` (misma plantilla en las dos líneas, variables con quién · cuándo · servicio) y `WHATSAPP_TEMPLATE_RECORDATORIO_RATING` (nombre de la pro). Sin plantilla van como mensaje normal, que Meta solo entrega dentro de la ventana. Ver `claude/confia-plantillas-meta.md`.
 
 ## Catálogo y perfil (hito 6)
 

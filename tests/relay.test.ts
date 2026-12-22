@@ -302,6 +302,9 @@ test('after the guarantee, problema and cuenta find no job; a new order starts i
   out = await w.client.say('cuenta')
   assert.match(bodies(out)[0], /No encuentro una cita reciente tuya/)
   out = await w.client.say('hola')
+  assert.equal(w.client.state, S.inicio)                 // hito 7: she has a past order to repeat
+  assert.match(lastButtons(out)!.body, /La última vez pediste Manicure con Ana R\./)
+  await w.client.tap('start:other')
   assert.equal(w.client.state, S.categoria)
 })
 
@@ -329,4 +332,38 @@ test('outside an appointment the pro bot still helps; media without a job is ref
   assert.match(pros[0].body, /No tienes ninguna cita abierta/)
   pros = await w.pro('disponible mañana 9 a 1')
   assert.match(pros[0].body, /Anotado: mañana/)
+})
+
+// en camino / llegué (hito 7) ------------------------------------------------------------------------------
+
+test('the pro says en camino and llegué: the client hears it, the job keeps the marks, repeats are no-ops', async () => {
+  const w = new World()
+  const j = await w.confirmed()
+  let pros = await w.pro('en camino')
+  assert.match(pros[0].body, /Le avisamos a Laura que vas en camino/)
+  let cli = w.cli.drain()
+  assert.equal(cli[0].body, 'Ana va en camino a tu cita de las 10:00 am.')
+  assert.ok(j.onWayAt, 'on_way_at stamped')
+  assert.equal(j.arrivedAt ?? null, null)
+
+  pros = await w.pro('voy en camino')
+  assert.match(pros[0].body, /Ya lo habíamos anotado/)
+  assert.equal(w.cli.drain().length, 0)
+
+  cli = await w.client.say('cita')
+  assert.match(cli[0].body, /Tu cita con Ana R\. es mañana 10:00 am.*Ana R\. va en camino\./)
+
+  pros = await w.pro('Llegué!')
+  assert.match(pros[0].body, /Le avisamos a Laura que llegaste/)
+  cli = w.cli.drain()
+  assert.equal(cli[0].body, 'Ana llegó.')
+  assert.ok(j.arrivedAt, 'arrived_at stamped')
+  cli = await w.client.say('cita')
+  assert.match(cli[0].body, /Ana R\. ya llegó\./)
+  assert.equal(w.db.messages.filter((m) => m.direction === 'bot_a_cliente').length, 2)
+
+  // without an open appointment the words mean nothing
+  const v = new World()
+  pros = await v.pro('en camino')
+  assert.match(pros[0].body, /No tienes ninguna cita abierta/)
 })

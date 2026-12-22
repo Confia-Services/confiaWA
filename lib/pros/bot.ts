@@ -6,7 +6,7 @@ import type { Incoming, ListSection } from '../whatsapp'
 import { addDays, dateInTz, formatDayLong, formatHour, formatPrice, formatWhen, localToIso, normalize } from '../clientes/format'
 import type { JobCard } from '../despacho/db'
 import { parseRating, ratingSections, type ForwardResult, type LateResult } from '../relay/relay'
-import type { ReadyOutcome } from '../relay/db'
+import type { ProgressOutcome, ProgressStep, ReadyOutcome } from '../relay/db'
 import { parseAvailability, type Range } from './availability'
 
 export type ProInfo = { id: string; phone: string; displayName: string; status: string }
@@ -45,6 +45,7 @@ export interface ProBotDeps {
     fromPro(job: JobCard, m: Incoming): Promise<ForwardResult>
     listo(job: JobCard): Promise<ReadyOutcome>
     late(job: JobCard, text: string): Promise<LateResult>
+    progress(job: JobCard, step: ProgressStep): Promise<ProgressOutcome>
   }
   alertTeam?(text: string): Promise<void>
 }
@@ -75,7 +76,7 @@ const MSG = {
     '• *no disponible mañana*\n' +
     '• *disponibilidad* para ver tu semana',
   helpInJob: (client: string) =>
-    `Estás en una cita con ${client}: lo que escribas aquí se lo pasamos a ella. Comandos: *cita* (los datos), *voy tarde, 3:30* (nueva hora), fotos del trabajo y *listo* al terminar, *ayuda* para nuestro equipo.`,
+    `Estás en una cita con ${client}: lo que escribas aquí se lo pasamos a ella. Comandos: *cita* (los datos), *en camino* y *llegué* (le avisamos), *voy tarde, 3:30* (nueva hora), fotos del trabajo y *listo* al terminar, *ayuda* para nuestro equipo.`,
   set: (day: string, ranges: Range[]) => `Anotado: ${day} ${ranges.map((r) => `${hour(r.start)} – ${hour(r.end)}`).join(' y ')}.`,
   cleared: (day: string) => `Listo: sin disponibilidad ${day}.`,
   nothingToClear: (day: string) => `No tenías disponibilidad declarada ${day}.`,
@@ -105,6 +106,9 @@ const MSG = {
   lateOk: (hour: string, client: string) => `Anotado: nueva hora ${hour}. Se lo avisamos a ${client}.`,
   lateOverlap: 'A esa hora tienes otra cita. Dime otra hora: *voy tarde, 3:30*.',
   lateInvalid: 'Dime la hora nueva, por ejemplo: *voy tarde, 3:30*.',
+  onWayOk: (client: string) => `Anotado. Le avisamos a ${client} que vas en camino.`,
+  arrivedOk: (client: string) => `Anotado. Le avisamos a ${client} que llegaste.`,
+  progressAlready: 'Ya lo habíamos anotado.',
 }
 
 function hour(hhmm: string): string {
@@ -112,6 +116,8 @@ function hour(hhmm: string): string {
 }
 
 const LATE = /^(voy tarde|llego tarde|llego|me retraso|retraso)\b/
+const ON_WAY = /^(en camino|voy en camino|ya voy|saliendo|ya sali|salgo)\b/
+const ARRIVED = /^(llegue|ya llegue|estoy aqui|estoy abajo|ya estoy aqui|estoy en la puerta)\b/
 
 /**
  * True when the sender is a registered pro and the message was handled here. False → not a pro (the webhook
@@ -154,7 +160,7 @@ export async function handleProMessage(m: Incoming, deps: ProBotDeps): Promise<b
     await say(MSG.noMediaOutsideJob)
     return true
   }
-  if (t === 'cita' || t === 'listo' || LATE.test(t)) {
+  if (t === 'cita' || t === 'listo' || LATE.test(t) || ON_WAY.test(t) || ARRIVED.test(t)) {
     await say(MSG.noJob)
     return true
   }
@@ -206,6 +212,13 @@ async function onJob(m: Incoming, deps: ProBotDeps, pro: ProInfo, job: JobCard) 
     await sendList(deps, to, MSG.listoDone(client), ratingSections())
     await deps.db.saveProSession(to, pro.id, P.ratingCliente, { job_id: job.jobId, client_name: client })
     return
+  }
+  if (ON_WAY.test(t) || ARRIVED.test(t)) {
+    const step: ProgressStep = ON_WAY.test(t) ? 'en_camino' : 'llego'
+    const outcome = await deps.relay.progress(job, step)
+    if (outcome === 'not_open') return say(MSG.listoNotOpen)
+    if (outcome === 'already') return say(MSG.progressAlready)
+    return say(step === 'en_camino' ? MSG.onWayOk(client) : MSG.arrivedOk(client))
   }
   if (LATE.test(t)) {
     const outcome = await deps.relay.late(job, m.text)

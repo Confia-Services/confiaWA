@@ -6,7 +6,7 @@
 
 import type { Incoming, Line, ListSection, Location, MediaKind } from '../whatsapp'
 import { dateInTz, formatHour, formatWhen, localToIso, publicName } from '../clientes/format'
-import type { BlockReason, DelayOutcome, JobCard, ReadyOutcome, RelayDb } from './db'
+import type { BlockReason, DelayOutcome, JobCard, ProgressOutcome, ProgressStep, ReadyOutcome, RelayDb } from './db'
 
 export interface RelayOutbox {
   text(to: string, body: string): Promise<void>
@@ -48,6 +48,8 @@ const COPY = {
   finished: (pro: string) => `${pro} marcó el trabajo como terminado.\n¿Cómo te fue? Califica del 1 al 5.`,
   rateLabel: 'Calificar',
   lateToClient: (pro: string, hour: string) => `${pro}: voy tarde, llego a las ${hour}.`,
+  onWay: (pro: string, hour: string) => `${pro} va en camino a tu cita de las ${hour}.`,
+  arrived: (pro: string) => `${pro} llegó.`,
 }
 
 const RATING_ROWS: { score: number; title: string; description: string }[] = [
@@ -191,6 +193,19 @@ export class Relay {
       const body = COPY.lateToClient(firstName(publicName(job.proName)), formatHour(at))
       await this.deps.clientes.text(job.clientWa, body)
       await this.db.recordMessage({ jobId: job.jobId, direction: 'pro_a_cliente', type: 'text', body })
+    }
+    return 'ok'
+  }
+
+  /** "en camino" / "llegué": the client hears it in plain words; nothing to confirm (hito 7). */
+  async progress(job: JobCard, step: ProgressStep): Promise<ProgressOutcome> {
+    const outcome = await this.db.progress(job.jobId, step)
+    if (outcome !== 'ok') return outcome
+    if (job.clientWa) {
+      const pro = firstName(publicName(job.proName))
+      const body = step === 'en_camino' ? COPY.onWay(pro, formatHour(job.scheduledAt)) : COPY.arrived(pro)
+      await this.deps.clientes.text(job.clientWa, body)
+      await this.db.recordMessage({ jobId: job.jobId, direction: 'bot_a_cliente', type: 'text', body })
     }
     return 'ok'
   }

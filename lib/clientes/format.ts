@@ -72,6 +72,11 @@ export function normalize(s: string): string {
     .trim()
 }
 
+/** "Ana Rodríguez" → "Ana"; what the bots use when they speak about someone in a sentence. */
+export function firstNameOf(s: string): string {
+  return s.trim().split(/\s+/)[0] || s
+}
+
 /** "Ana Rodríguez Pérez" → "Ana R." (same rule as pro_public_name() in the database). */
 export function publicName(displayName: string | null | undefined): string {
   const parts = (displayName ?? '').trim().split(/\s+/).filter(Boolean)

@@ -29,6 +29,10 @@ supabase/
                                 open_dispute · msg_type con video/document/sticker/contacts · transiciones de job sin en_cola (22 dic 2026)
     0024_catalog_pages.sql      páginas públicas: ratings.comment_status (reseñas aprobadas) · catalog_next_starts · catalog_profile · catalog_zones ·
                                 catalog_services · dispatch_pending con service_slug (22 dic 2026)
+    0025_known_client_reminders.sql
+                                clienta conocida y recordatorios: client_last_order · jobs.on_way_at / arrived_at + pro_job_progress ·
+                                jobs.reminder_sent_at / rating_reminder_sent_at · reminder_due_at · reminders_due · reminder_mark_sent ·
+                                job_card con las marcas · setting cita_reminder_hours (22 dic 2026)
   seed.sql                      zonas, categorías, servicios definitivos (26 oct), settings
   tests/
     run_local.sh                reconstruye todo en un Postgres local (0000 → 0011–0018 → seed) y imprime la huella del catálogo
@@ -36,8 +40,8 @@ supabase/
     schema_catalog.sql          snapshot del catálogo como texto; corre igual en prod y en local para compararlos
     smoke.sql                   tres pros ficticias verificadas: rejilla de horas, catálogo, despacho (ofertas, sí/no, carrera, re-hora, disponibilidad,
                                 cancelación de la clienta), solape, relay y cierre (mensajes, voy tarde, fotos, listo, rating, propina, disputa,
-                                garantía vencida), páginas públicas (perfil, reseñas aprobadas, próximas horas), demanda sin oferta,
-                                identidades (0020–0024). Se revierte al final.
+                                garantía vencida), páginas públicas (perfil, reseñas aprobadas, próximas horas), última orden de la clienta,
+                                en camino / llegué, recordatorios, demanda sin oferta, identidades (0020–0025). Se revierte al final.
                                 (el smoke original onboarding → cierre → disputa se perdió con 0001–0010; pendiente de rehacer)
 ```
 
@@ -104,6 +108,9 @@ Los scripts (Supabase Edge Functions, `functions/`) son pegamento entre el webho
 - `catalog_next_starts(zone_id, service_id, pro_id, desde, días)` → la primera hora pedible de cada día próximo con disponibilidad ("Disponible hoy 3:00 pm · mañana 10:00 am").
 - `catalog_profile(slug)` → el perfil público en una fila: nombre público, sello, rating, zona, servicios con precio de tabla, portafolio aprobado, reseñas aprobadas (sin nombre de clienta), bloques de la semana. Nunca teléfono, cédula, nombre legal ni foto de rostro.
 - `catalog_zones()` / `catalog_services()` → lo que ofrece `/pros` sin parámetros.
+- `client_last_order(client_id)` → su última cita cerrada: servicio, sector, dirección y la pro solo si la calificó con 4–5 y sigue verificada ("Lo mismo de antes").
+- `pro_job_progress(job_id, 'en_camino' | 'llego')` → marca `on_way_at` / `arrived_at` en la cita abierta; `ok` / `already` / `not_open`.
+- `reminders_due()` → lo que toca mandar ahora: `cita` (2 h antes, nunca antes de las 7:30 → la víspera a las 7:30 pm; no si se reservó después de esa hora) y `rating` (12 h tras `listo` sin calificación, dentro de la ventana de cierre). `reminder_mark_sent(job_id, kind)` lo marca; `reminder_due_at(ts)` es la regla.
 - `dispatch_next_offer(request_id)` → bloquea la solicitud, la pasa a `despachando` e inserta la siguiente oferta (o nada si está pausada, hay una pendiente o no quedan candidatas). Las ofertas llevan `slot_at`: al cambiar la hora se puede volver a preguntar a las mismas pros.
 - `pro_offer_reply(pro_id, texto)` → resuelve la oferta pendiente de la pro: `none` · `invalida` · `no` · `job` (crea el job) · `overlap` (carrera: ya se le ocupó) · `request_closed`.
 - `job_card(job_id | null, client_id | null, pro_id | null, closed)` → la tarjeta de la cita: pro (nombre, foto, rating, trabajos), servicio, hora, dirección, clienta, fotos, fechas de cierre, garantía y quién calificó. Por clienta: su cita abierta; por pro: la suya (activa primero); con `closed`: la cita más reciente de la clienta esperando rating o cerrada dentro de la garantía (`cuenta`, `problema`).

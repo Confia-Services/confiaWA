@@ -9,7 +9,7 @@
 // All I/O goes through `BotDeps` so the whole conversation can be exercised in tests without WhatsApp or Supabase.
 
 import type { Button, ListSection, Incoming } from '../whatsapp'
-import type { ClientDb, JobCard, Service, SessionContext, Zone } from './db'
+import type { ClientDb, JobCard, LastOrder, Service, SessionContext, Zone } from './db'
 import { DISPATCH_IDS } from '../despacho/dispatcher'
 import { parseRating, ratingSections, type ForwardResult } from '../relay/relay'
 import { addDays, capitalize, dateInTz, formatDayLong, formatDayShort, formatHour, formatPrice, formatWhen, normalize, publicName } from './format'
@@ -51,6 +51,7 @@ export interface BotDeps {
 export const S = {
   nombre: 'cliente.nombre',
   consentimiento: 'cliente.consentimiento',
+  inicio: 'cliente.inicio',                      // known client: lo mismo / otro servicio (§2.13)
   categoria: 'pedido.categoria',
   servicio: 'pedido.servicio',
   sector: 'pedido.sector',
@@ -144,6 +145,12 @@ const MSG = {
   consentRequired: 'Para seguir necesitamos que aceptes. Si prefieres, escríbenos cuando quieras.',
   consentThanks: '¡Listo!',
   greetingKnown: (name: string) => `¡Hola de nuevo, ${name}! ¿Qué necesitas?`,
+  greetingRepeat: (name: string, service: string, pro: string | null, zone: string) =>
+    `¡Hola de nuevo, ${name}! La última vez pediste ${service}${pro ? ` con ${pro}` : ''} en ${zone}. ¿Qué necesitas?`,
+  repeatPro: (pro: string) => `Perfecto: ${pro} otra vez, misma dirección. Solo falta el día y la hora.`,
+  repeatNoPro: 'Perfecto: mismo servicio y misma dirección. Solo falta el día y la hora.',
+  citaOnWay: (pro: string) => `${pro} va en camino.`,
+  citaArrived: (pro: string) => `${pro} ya llegó.`,
   askCategory: '¿Qué servicio necesitas?',
   noCategories: 'Todavía no tenemos profesionales disponibles. Te avisamos en cuanto abramos.',
   askService: (category: string) => `${category}: ¿cuál?`,
@@ -240,6 +247,8 @@ const BTN = {
   cancelNo: { id: 'cancel:no', title: 'No' },
   newAddress: { id: 'addr:new', title: 'Otra dirección' },
   skipComment: { id: 'comment:skip', title: 'Omitir' },
+  repeat: { id: 'start:repeat', title: 'Lo mismo de antes' },
+  other: { id: 'start:other', title: 'Otro servicio' },
 }
 
 // ---------------------------------------------------------------------------
@@ -853,7 +862,8 @@ async function onCita(f: Flow) {
   const when = formatWhen(job.scheduledAt, f.today)
   const pro = publicName(job.proName)
   if (t === 'cita' || t === 'mi cita') {
-    await f.say(MSG.citaInfo(pro, when))
+    const progress = job.arrivedAt ? ` ${MSG.citaArrived(pro)}` : job.onWayAt ? ` ${MSG.citaOnWay(pro)}` : ''
+    await f.say(MSG.citaInfo(pro, when) + progress)
     return
   }
   if (t === 'cancelar') {
@@ -1007,10 +1017,50 @@ async function onCitaCancel(f: Flow) {
   await f.say(MSG.jobKept)
 }
 
-/** A known client starts (or restarts) an order: greeting, then the first missing question. */
+/**
+ * A known client starts (or restarts) an order. With nothing prefilled and a past order, she gets "Lo mismo de antes" /
+ * "Otro servicio" (§2.13); otherwise greeting, then the first missing question.
+ */
 async function startOrder(f: Flow) {
-  await f.say(MSG.greetingKnown(f.ctx.first_name ?? ''))
-  await next(f)
+  const name = f.ctx.first_name ?? ''
+  const prefilled = !!(f.ctx.service_id || f.ctx.preferred_pro_id || f.ctx.category_id)
+  const last = prefilled ? null : await f.db.lastOrder(f.ctx.client_id!)
+  if (!last) {
+    await f.say(MSG.greetingKnown(name))
+    await next(f)
+    return
+  }
+  const pro = last.pro ? publicName(last.pro.displayName) : null
+  await f.buttons(S.inicio, MSG.greetingRepeat(name, last.service.name, pro, last.zoneName), [BTN.repeat, BTN.other])
+}
+
+function repeatFields(last: LastOrder): Partial<Ctx> {
+  return {
+    ...serviceFields(last.service),
+    zone_id: last.zoneId, zone_name: last.zoneName, zone_slug: last.zoneSlug,
+    address_id: last.addressId ?? undefined, address_line: last.addressLine ?? undefined,
+    preferred_pro_id: last.pro?.id, preferred_pro_name: last.pro ? publicName(last.pro.displayName) : undefined, preferred_pro_slug: last.pro?.slug,
+    path: 'auto',
+    source_ref: 'repeat',
+  }
+}
+
+async function onStart(f: Flow) {
+  const choice = f.choice()
+  if (choice === BTN.repeat.id) {
+    const last = await f.db.lastOrder(f.ctx.client_id!)
+    if (!last) {
+      await f.set(S.idle, CLEAR_ORDER)
+      return next(f)
+    }
+    await f.set(S.idle, repeatFields(last))
+    await reconcilePreferredPro(f)
+    await f.say(f.ctx.preferred_pro_name ? MSG.repeatPro(f.ctx.preferred_pro_name) : MSG.repeatNoPro)
+    return next(f)
+  }
+  // "Otro servicio", or anything typed: the regular order from the top
+  await f.set(S.idle, CLEAR_ORDER)
+  return next(f)
 }
 
 // ---------------------------------------------------------------------------
@@ -1078,6 +1128,7 @@ export async function handleClientMessage(m: Incoming, deps: BotDeps): Promise<v
   switch (f.state) {
     case S.nombre: return onName(f)
     case S.consentimiento: return onConsent(f)
+    case S.inicio: return onStart(f)
     case S.categoria: return onCategory(f)
     case S.servicio: return onService(f)
     case S.sector: return onZone(f)

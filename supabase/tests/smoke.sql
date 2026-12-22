@@ -1,6 +1,6 @@
--- Smoke test for the booking model (0020–0024): three fictitious verified pros, availability blocks, bookable starts,
+-- Smoke test for the booking model (0020–0025): three fictitious verified pros, availability blocks, bookable starts,
 -- catalog order, dispatch (offers, sí/no, races, client cancellation), overlap protection, relay and closing, demand without
--- offer and WhatsApp identities. Runs inside a transaction and rolls back, so the catalog fingerprint printed by
+-- offer, WhatsApp identities, known client, pro progress and reminders. Runs inside a transaction and rolls back, so the catalog fingerprint printed by
 -- run_local.sh is unaffected.
 begin;
 
@@ -367,6 +367,81 @@ begin
   assert not exists (select 1 from job_card(null, 'aaaaaaaa-0000-0000-0000-000000000002', null, true)), 'expired job is out of the closed scope';
 end $$;
 
+-- known client, en camino / llegué, reminders (0025, hito 7) ----------------------------------------------
+do $$
+declare lo record; j uuid := 'dddddddd-0000-0000-0000-000000000005'; j4 uuid := 'dddddddd-0000-0000-0000-000000000008';
+begin
+  -- an open appointment for the progress and reminder checks: María with Ana, tomorrow 14:00
+  insert into requests (id, client_id, service_id, zone_id, address_id, requested_at) values
+    ('bbbbbbbb-0000-0000-0000-000000000008', 'aaaaaaaa-0000-0000-0000-000000000001', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688',
+     '21053102-d6ed-428c-a567-1f73eac07130', 'aaaaaaaa-0000-0000-0000-000000000011', pg_temp.sd('14:00'));
+  insert into dispatch_offers (id, request_id, pro_id, rank, expires_at, response, responded_at) values
+    ('cccccccc-0000-0000-0000-000000000009', 'bbbbbbbb-0000-0000-0000-000000000008', '11111111-1111-1111-1111-111111111111', 1, now() + interval '5 min', 'si', now());
+  insert into jobs (id, request_id, pro_id, offer_id) values
+    (j4, 'bbbbbbbb-0000-0000-0000-000000000008', '11111111-1111-1111-1111-111111111111', 'cccccccc-0000-0000-0000-000000000009');
+
+  -- Laura's last order: Bea, rated 5 → repeatable with the pro
+  update jobs set guarantee_until = current_date + 7 where id = j;
+  select * into lo from client_last_order('aaaaaaaa-0000-0000-0000-000000000002');
+  assert lo.job_id = j and lo.service_slug = 'manicure' and lo.zone_slug = 'naco' and lo.address_line = 'Calle 3 #4', 'last order: service, zone, address';
+  assert lo.pro_id = '22222222-2222-2222-2222-222222222222' and lo.pro_name = 'Bea Pérez' and lo.pro_score = 5, 'last order keeps the pro rated 5';
+  update ratings set score = 3 where job_id = j and direction = 'cliente_a_pro';
+  select * into lo from client_last_order('aaaaaaaa-0000-0000-0000-000000000002');
+  assert lo.pro_id is null and lo.service_id is not null, 'rated 3: same service, no pro';
+  update ratings set score = 5 where job_id = j and direction = 'cliente_a_pro';
+  update pros set status = 'suspendida' where id = '22222222-2222-2222-2222-222222222222';
+  assert (select pro_id from client_last_order('aaaaaaaa-0000-0000-0000-000000000002')) is null, 'suspended pro is not repeated';
+  update pros set status = 'verificada' where id = '22222222-2222-2222-2222-222222222222';
+  assert not exists (select 1 from client_last_order('aaaaaaaa-0000-0000-0000-000000000001')), 'María never closed a job: nothing to repeat';
+
+  -- en camino / llegué on María's open job (tomorrow 14:00, aceptado)
+  assert pro_job_progress(j4, 'en_camino') = 'ok', 'en camino';
+  assert pro_job_progress(j4, 'en_camino') = 'already', 'en camino twice';
+  assert (select on_way_at is not null and arrived_at is null from jobs where id = j4), 'on_way_at only';
+  assert pro_job_progress(j4, 'llego') = 'ok', 'llegué';
+  assert (select arrived_at is not null from jobs where id = j4), 'arrived_at stamped';
+  assert (select on_way_at is not null and arrived_at is not null from job_card(j4)), 'card carries both marks';
+  assert pro_job_progress(j, 'llego') = 'not_open', 'closed job: not open';
+  update jobs set on_way_at = null, arrived_at = null where id = j4;
+
+  -- reminder timing: 2 h before, never before 07:30 → evening before 19:30
+  assert reminder_due_at(pg_temp.sd('10:00')) = pg_temp.sd('08:00'), '10:00 → 08:00';
+  assert reminder_due_at(pg_temp.sd('09:00')) = pg_temp.sd('19:30') - interval '1 day', '09:00 → evening before 19:30';
+  assert reminder_due_at(pg_temp.sd('18:30')) = pg_temp.sd('16:30'), '18:30 → 16:30';
+
+  -- reminders_due: the job tomorrow 14:00 is due only from 12:00 tomorrow (now is today): nothing yet
+  assert not exists (select 1 from reminders_due() where kind = 'cita' and job_id = j4), 'not due yet';
+  -- move the job to 1.5 h from now (created earlier): due
+  update jobs set scheduled_at = now() + interval '90 min', created_at = now() - interval '1 day' where id = j4;
+  assert exists (select 1 from reminders_due() where kind = 'cita' and job_id = j4 and pro_phone = '+18090000101' and client_name = 'María'), 'due: cita for both lines';
+  perform reminder_mark_sent(j4, 'cita');
+  assert not exists (select 1 from reminders_due() where kind = 'cita' and job_id = j4), 'sent once';
+  -- booked after the reminder time → none
+  update jobs set reminder_sent_at = null, created_at = now() where id = j4;
+  assert not exists (select 1 from reminders_due() where kind = 'cita' and job_id = j4), 'late booking: no reminder';
+  update jobs set scheduled_at = pg_temp.sd('14:00'), created_at = now() - interval '1 hour' where id = j4;
+
+  -- rating nudge: a job waiting 13 h for the client, not rated
+  insert into requests (id, client_id, service_id, zone_id, address_id, requested_at) values
+    ('bbbbbbbb-0000-0000-0000-000000000007', 'aaaaaaaa-0000-0000-0000-000000000001', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688',
+     '21053102-d6ed-428c-a567-1f73eac07130', 'aaaaaaaa-0000-0000-0000-000000000011', now() - interval '15 hours');
+  insert into dispatch_offers (id, request_id, pro_id, rank, expires_at, response, responded_at) values
+    ('cccccccc-0000-0000-0000-000000000008', 'bbbbbbbb-0000-0000-0000-000000000007', '11111111-1111-1111-1111-111111111111', 1, now(), 'si', now());
+  insert into jobs (id, request_id, pro_id, offer_id, scheduled_at) values
+    ('dddddddd-0000-0000-0000-000000000007', 'bbbbbbbb-0000-0000-0000-000000000007', '11111111-1111-1111-1111-111111111111', 'cccccccc-0000-0000-0000-000000000008', now() - interval '15 hours');
+  insert into job_photos (job_id, url) values ('dddddddd-0000-0000-0000-000000000007', 'job-photos/x/1.jpg');
+  update jobs set status = 'activo' where id = 'dddddddd-0000-0000-0000-000000000007';
+  update jobs set status = 'esperando_cliente' where id = 'dddddddd-0000-0000-0000-000000000007';
+  update jobs set completed_at = now() - interval '11 hours' where id = 'dddddddd-0000-0000-0000-000000000007';
+  assert not exists (select 1 from reminders_due() where kind = 'rating'), '11 h: not yet';
+  update jobs set completed_at = now() - interval '13 hours' where id = 'dddddddd-0000-0000-0000-000000000007';
+  assert (select count(*) from reminders_due() where kind = 'rating' and job_id = 'dddddddd-0000-0000-0000-000000000007' and pro_name = 'Ana Rodríguez') = 1, '13 h: rating nudge due';
+  perform reminder_mark_sent('dddddddd-0000-0000-0000-000000000007', 'rating');
+  assert not exists (select 1 from reminders_due() where kind = 'rating'), 'nudge sent once';
+  update jobs set rating_reminder_sent_at = null, completed_at = now() - interval '25 hours' where id = 'dddddddd-0000-0000-0000-000000000007';
+  assert not exists (select 1 from reminders_due() where kind = 'rating'), 'past the auto-close window: nothing';
+end $$;
+
 -- catalog pages (0024, §3) ------------------------------------------------------------------------------
 do $$
 declare pr record; j uuid := 'dddddddd-0000-0000-0000-000000000005';
@@ -396,5 +471,5 @@ begin
   assert exists (select 1 from catalog_services() where slug = 'manicure' and category_slug = 'unas'), 'services with category';
 end $$;
 
-select 'smoke 0020/0021/0022/0023/0024: all assertions passed' as result;
+select 'smoke 0020/0021/0022/0023/0024/0025: all assertions passed' as result;
 rollback;
