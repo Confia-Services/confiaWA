@@ -40,3 +40,6 @@ Icon?
 .vscode/
 .idea/
 *.swp
+
+# Tests (compiled by npm test)
+.test-dist/

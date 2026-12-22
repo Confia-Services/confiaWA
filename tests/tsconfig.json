@@ -1,0 +1,15 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "incremental": false,
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "outDir": "../.test-dist",
+    "rootDir": "..",
+    "plugins": [],
+    "types": ["node"],
+    "jsx": "react-jsx"
+  },
+  "include": ["./**/*.ts", "./**/*.tsx", "../lib/**/*.ts", "../lib/**/*.tsx"]
+}
