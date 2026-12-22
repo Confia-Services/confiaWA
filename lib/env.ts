@@ -33,6 +33,8 @@ export const env = {
   whatsappAppSecret: () => read(['WHATSAPP_APP_SECRET'], false),
   // Public base URL of the catalog pages (/pros, /pro/{slug}). Unset → the bot never offers "Ver profesionales".
   catalogBaseUrl: () => read(['CATALOG_BASE_URL'], false),
+  // Clientes WhatsApp number (digits, no +) for the wa.me buttons of the catalog pages. Unset → pages render without buttons.
+  whatsappNumberClientes: () => read(['WHATSAPP_NUMBER_CLIENTES'], false),
   // WhatsApp number (digits, no +) that receives internal alerts: new requests, confirmations, escalations.
   teamAlertPhone: () => read(['TEAM_ALERT_PHONE'], false),
   // Shared secret for POST /api/dispatch/tick (called every minute by pg_cron → pg_net, or by a Vercel cron). Unset → 503.

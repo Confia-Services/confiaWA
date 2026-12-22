@@ -306,7 +306,7 @@ export class FakeDb implements ClientDb, DispatchDb, ProDb, RelayDb {
         return {
           id: r.id, status: r.status, createdAt: r.createdAt,
           clientId: r.clientId, clientWa: wa, clientName: client?.firstName ?? '',
-          serviceId: svc.id, serviceName: svc.name, price: svc.price, durationMin: svc.durationMin,
+          serviceId: svc.id, serviceSlug: svc.slug, serviceName: svc.name, price: svc.price, durationMin: svc.durationMin,
           zoneId: zone.id, zoneName: zone.name, zoneSlug: zone.slug,
           addressLine: this.addressRows.find((a) => a.id === r.addressId)?.line ?? null, notes: r.notes,
           requestedAt: r.requestedAt!,

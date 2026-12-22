@@ -1,4 +1,4 @@
--- Smoke test for the booking model (0020/0021/0022): three fictitious verified pros, availability blocks, bookable starts,
+-- Smoke test for the booking model (0020–0024): three fictitious verified pros, availability blocks, bookable starts,
 -- catalog order, dispatch (offers, sí/no, races, client cancellation), overlap protection, relay and closing, demand without
 -- offer and WhatsApp identities. Runs inside a transaction and rolls back, so the catalog fingerprint printed by
 -- run_local.sh is unaffected.
@@ -367,5 +367,34 @@ begin
   assert not exists (select 1 from job_card(null, 'aaaaaaaa-0000-0000-0000-000000000002', null, true)), 'expired job is out of the closed scope';
 end $$;
 
-select 'smoke 0020/0021/0022/0023: all assertions passed' as result;
+-- catalog pages (0024, §3) ------------------------------------------------------------------------------
+do $$
+declare pr record; j uuid := 'dddddddd-0000-0000-0000-000000000005';
+begin
+  select * into pr from catalog_profile('ana-r');
+  assert pr.public_name = 'Ana R.' and pr.zone_slug = 'naco' and pr.zone_city = 'Santo Domingo', 'profile basics';
+  assert json_array_length(pr.portfolio) = 3, 'approved portfolio photos';
+  assert pr.services->0->>'slug' = 'manicure' and (pr.services->0->>'price')::numeric = 700, 'services with the table price';
+  assert json_array_length(pr.availability) >= 1, 'availability blocks of the week';
+  assert not exists (select 1 from catalog_profile('nadie')), 'unknown slug → nothing';
+  update pros set status = 'suspendida' where id = '33333333-3333-3333-3333-333333333333';
+  assert not exists (select 1 from catalog_profile('carla-g')), 'suspended pro has no public profile';
+
+  -- reviews appear only once approved
+  assert json_array_length((select reviews from catalog_profile('bea-p'))) = 0, 'comment pending → no review';
+  update ratings set comment_status = 'aprobada' where job_id = j and direction = 'cliente_a_pro';
+  assert (select reviews->0->>'comment' from catalog_profile('bea-p')) = 'Excelente, muy puntual', 'approved comment is public';
+  update ratings set comment = null where job_id = j and direction = 'cliente_a_pro';
+  assert (select comment_status from ratings where job_id = j and direction = 'cliente_a_pro') = 'pendiente', 'no comment → nothing approved';
+
+  -- next starts across days: Ana has 09–13 tomorrow
+  assert (select count(*) from catalog_next_starts('21053102-d6ed-428c-a567-1f73eac07130', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688',
+                                                   '11111111-1111-1111-1111-111111111111', current_date, 7)) = 1, 'one day with availability';
+  assert (select min(starts_at) from catalog_next_starts('21053102-d6ed-428c-a567-1f73eac07130', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688',
+                                                         '11111111-1111-1111-1111-111111111111', current_date, 7)) = pg_temp.sd('09:00'), 'first start of the day';
+  assert (select count(*) from catalog_zones() where slug = 'naco' and pros = 2) = 1, 'zones with verified pro count';
+  assert exists (select 1 from catalog_services() where slug = 'manicure' and category_slug = 'unas'), 'services with category';
+end $$;
+
+select 'smoke 0020/0021/0022/0023/0024: all assertions passed' as result;
 rollback;

@@ -10,6 +10,7 @@ export type PendingRequest = {
   clientWa: string | null
   clientName: string
   serviceId: string
+  serviceSlug: string
   serviceName: string
   price: number | null
   durationMin: number
@@ -104,7 +105,7 @@ function num(v: unknown): number | null {
 type PendingRow = {
   request_id: string; status: string; created_at: string
   client_id: string; client_wa: string | null; client_name: string
-  service_id: string; service_name: string; price: string | number | null; duration_min: number
+  service_id: string; service_slug: string; service_name: string; price: string | number | null; duration_min: number
   zone_id: string; zone_name: string; zone_slug: string; address_line: string | null; notes: string | null
   requested_at: string
   preferred_pro_id: string | null; preferred_pro_name: string | null
@@ -116,7 +117,7 @@ function toPending(r: PendingRow): PendingRequest {
   return {
     id: r.request_id, status: r.status, createdAt: r.created_at,
     clientId: r.client_id, clientWa: r.client_wa, clientName: r.client_name,
-    serviceId: r.service_id, serviceName: r.service_name, price: num(r.price), durationMin: r.duration_min,
+    serviceId: r.service_id, serviceSlug: r.service_slug, serviceName: r.service_name, price: num(r.price), durationMin: r.duration_min,
     zoneId: r.zone_id, zoneName: r.zone_name, zoneSlug: r.zone_slug, addressLine: r.address_line, notes: r.notes,
     requestedAt: r.requested_at,
     preferredProId: r.preferred_pro_id, preferredProName: r.preferred_pro_name,

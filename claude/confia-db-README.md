@@ -27,6 +27,8 @@ supabase/
                                 un job vivo por request · set/clear_availability · cancel_job_by_client · cron_dispatch_tick (pg_net + Vault) (22 dic 2026)
     0023_relay_close.sql        relay y cierre: job_card(job | client | pro, closed) con fotos, garantía y quién calificó · pro_mark_ready · pro_delay_job ·
                                 open_dispute · msg_type con video/document/sticker/contacts · transiciones de job sin en_cola (22 dic 2026)
+    0024_catalog_pages.sql      páginas públicas: ratings.comment_status (reseñas aprobadas) · catalog_next_starts · catalog_profile · catalog_zones ·
+                                catalog_services · dispatch_pending con service_slug (22 dic 2026)
   seed.sql                      zonas, categorías, servicios definitivos (26 oct), settings
   tests/
     run_local.sh                reconstruye todo en un Postgres local (0000 → 0011–0018 → seed) y imprime la huella del catálogo
@@ -34,7 +36,8 @@ supabase/
     schema_catalog.sql          snapshot del catálogo como texto; corre igual en prod y en local para compararlos
     smoke.sql                   tres pros ficticias verificadas: rejilla de horas, catálogo, despacho (ofertas, sí/no, carrera, re-hora, disponibilidad,
                                 cancelación de la clienta), solape, relay y cierre (mensajes, voy tarde, fotos, listo, rating, propina, disputa,
-                                garantía vencida), demanda sin oferta, identidades (0020–0023). Se revierte al final.
+                                garantía vencida), páginas públicas (perfil, reseñas aprobadas, próximas horas), demanda sin oferta,
+                                identidades (0020–0024). Se revierte al final.
                                 (el smoke original onboarding → cierre → disputa se perdió con 0001–0010; pendiente de rehacer)
 ```
 
@@ -98,6 +101,9 @@ Los scripts (Supabase Edge Functions, `functions/`) son pegamento entre el webho
 - `bookable_days(zone_id, service_id, desde, días, pro_id?)` → qué días próximos tienen alguna hora libre, en una sola llamada.
 - `dispatch_candidates(request_id)` → lista ordenada (preferida primero, misma rotación de nuevas) de pros verificadas, con bloque libre, sin solape, no preguntadas para esa hora y sin otra oferta pendiente.
 - `dispatch_pending([request_id])` → solicitudes abiertas con hora: todo lo que el despachador necesita (clienta, servicio, precio, zona, dirección, preferida, marcas de tiempo, ofertas enviadas, oferta pendiente).
+- `catalog_next_starts(zone_id, service_id, pro_id, desde, días)` → la primera hora pedible de cada día próximo con disponibilidad ("Disponible hoy 3:00 pm · mañana 10:00 am").
+- `catalog_profile(slug)` → el perfil público en una fila: nombre público, sello, rating, zona, servicios con precio de tabla, portafolio aprobado, reseñas aprobadas (sin nombre de clienta), bloques de la semana. Nunca teléfono, cédula, nombre legal ni foto de rostro.
+- `catalog_zones()` / `catalog_services()` → lo que ofrece `/pros` sin parámetros.
 - `dispatch_next_offer(request_id)` → bloquea la solicitud, la pasa a `despachando` e inserta la siguiente oferta (o nada si está pausada, hay una pendiente o no quedan candidatas). Las ofertas llevan `slot_at`: al cambiar la hora se puede volver a preguntar a las mismas pros.
 - `pro_offer_reply(pro_id, texto)` → resuelve la oferta pendiente de la pro: `none` · `invalida` · `no` · `job` (crea el job) · `overlap` (carrera: ya se le ocupó) · `request_closed`.
 - `job_card(job_id | null, client_id | null, pro_id | null, closed)` → la tarjeta de la cita: pro (nombre, foto, rating, trabajos), servicio, hora, dirección, clienta, fotos, fechas de cierre, garantía y quién calificó. Por clienta: su cita abierta; por pro: la suya (activa primero); con `closed`: la cita más reciente de la clienta esperando rating o cerrada dentro de la garantía (`cuenta`, `problema`).

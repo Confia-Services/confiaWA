@@ -300,7 +300,7 @@ export class Dispatcher {
     if (this.deps.catalogBaseUrl) buttons.push({ id: DISPATCH_IDS.prefCatalog, title: 'Elegir otra' })
     buttons.push({ id: DISPATCH_IDS.cancelYes, title: 'Cancelar pedido' })
     await this.db.setClientSession(r.clientWa, r.clientId, CLIENT_STATE.preferida, {
-      client_id: r.clientId, first_name: r.clientName, request_id: r.id, service_id: r.serviceId, zone_slug: r.zoneSlug,
+      client_id: r.clientId, first_name: r.clientName, request_id: r.id, service_id: r.serviceId, service_slug: r.serviceSlug, zone_slug: r.zoneSlug,
       menu: buttons.map((b) => ({ id: b.id, title: b.title })),
     })
     await this.deps.clientes.buttons(r.clientWa, CLI.preferredNo(publicName(r.preferredProName)), buttons)

@@ -86,6 +86,7 @@ export type Ctx = {
   category_id?: string
   category_name?: string
   service_id?: string
+  service_slug?: string
   service_name?: string
   service_price?: number | null
   service_duration?: number
@@ -118,7 +119,7 @@ const DAYS_AHEAD = 7
 const CLEAR_ORDER: Partial<Ctx> = {
   source_ref: undefined,
   category_id: undefined, category_name: undefined,
-  service_id: undefined, service_name: undefined, service_price: undefined, service_duration: undefined, service_advance: undefined,
+  service_id: undefined, service_slug: undefined, service_name: undefined, service_price: undefined, service_duration: undefined, service_advance: undefined,
   zone_id: undefined, zone_name: undefined, zone_slug: undefined,
   address_id: undefined, address_line: undefined,
   preferred_pro_id: undefined, preferred_pro_name: undefined, preferred_pro_slug: undefined,
@@ -338,6 +339,7 @@ function serviceFields(s: Service): Partial<Ctx> {
     category_id: s.categoryId,
     category_name: s.categoryName,
     service_id: s.id,
+    service_slug: s.slug,
     service_name: s.name,
     service_price: s.price,
     service_duration: s.durationMin,
@@ -402,7 +404,7 @@ async function askPath(f: Flow) {
 function catalogUrl(f: Flow): string {
   const base = (f.deps.catalogBaseUrl ?? '').replace(/\/$/, '')
   const q = new URLSearchParams()
-  if (f.ctx.service_id) q.set('servicio', f.ctx.service_id)
+  if (f.ctx.service_slug) q.set('servicio', f.ctx.service_slug)
   if (f.ctx.zone_slug) q.set('zona', f.ctx.zone_slug)
   return `${base}/pros?${q.toString()}`
 }

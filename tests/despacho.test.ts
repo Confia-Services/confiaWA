@@ -246,7 +246,7 @@ test('preferred pro says no → "Elegir otra" cancels and sends the catalog link
   const { requestId } = await w.placeOrder('Quiero pedir manicure con ana-r')
   await w.pro(WA_ANA, 'no'); w.cli.drain()
   const out = await w.client.tap('pref:catalog', 'Elegir otra')
-  assert.match(bodies(out)[0], /https:\/\/confia\.example\/pros\?servicio=s-mani&zona=naco/)
+  assert.match(bodies(out)[0], /https:\/\/confia\.example\/pros\?servicio=manicure&zona=naco/)
   assert.equal(w.request(requestId).status, 'cancelada')
   assert.equal(w.client.state, S.idle)
 

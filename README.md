@@ -8,6 +8,8 @@ Confía Services · bot de WhatsApp (Next.js 15 + Supabase).
 - `lib/despacho/` — despacho (spec §4): `dispatcher.ts` ofertas una a una, temporizadores, alternativas, escalado y confirmación; `db.ts` las funciones SQL de 0022 detrás de una interfaz; `index.ts` cableado real.
 - `lib/pros/` — lo que hace una pro registrada en su línea: responder sí/no a una oferta (`bot.ts` → despachador), declarar disponibilidad en texto libre (`availability.ts`), hablar con su clienta por el relay, mandar fotos del trabajo y `listo`, `voy tarde`, y calificar a la clienta al cerrar.
 - `lib/relay/` — relay y cierre (spec §2.10–2.12): `relay.ts` reenvío con nombre, bloqueo de teléfonos y llamadas, fotos del trabajo, `listo`, `voy tarde`; `db.ts` mensajes, fotos, `pro_mark_ready` / `pro_delay_job`; `index.ts` cableado real (descarga y re-subida de media entre líneas, fotos a Storage).
+- `lib/catalogo/` — páginas públicas (spec §3): `db.ts` lectura de solo campos públicos detrás de una interfaz, `ui.tsx` el markup de `/pros` y `/pro/{slug}` (React puro, probado con `react-dom/server`), `links.ts` el enlace `wa.me` con el texto que el bot reconoce.
+- `app/pros/page.tsx` y `app/pro/[slug]/page.tsx` — catálogo y perfil, server components sobre `lib/catalogo`. `app/globals.css` estilos móvil primero; el color de acento es el de la categoría (la C modular).
 - `lib/whatsapp.ts` — envío de texto, botones, listas, media y ubicación por línea (`pros` / `clientes`), descarga y subida de media, normalización de mensajes entrantes y verificación de firma.
 - `lib/supabase.ts` — sesiones (`bot_sessions`), menús desde `categories` / `zones`, eventos crudos (`channel_events`), alta de pros.
 - `lib/env.ts` — variables de entorno con nombres canónicos y fallbacks.
@@ -27,7 +29,7 @@ Las de `.env.example`. Los nombres antiguos del primer despliegue siguen funcion
 
 `WHATSAPP_APP_SECRET` es nuevo: sin él, el webhook acepta cualquier POST y lo avisa en el log. Se saca de Meta for Developers → App → Configuración básica → App secret.
 
-Opcionales: `CATALOG_BASE_URL` (sin ella el bot nunca ofrece "Ver profesionales"; la página llega en el hito 6) y `TEAM_ALERT_PHONE` (número que recibe por la línea de pros los avisos internos: pedido nuevo, cita confirmada, sin profesional, ayuda, cancelación tardía).
+Opcionales: `CATALOG_BASE_URL` (la URL pública de este mismo despliegue; sin ella el bot nunca ofrece "Ver profesionales"), `WHATSAPP_NUMBER_CLIENTES` (dígitos del número Clientes para los botones «Pedir con…» del catálogo; sin él las páginas salen sin botón) y `TEAM_ALERT_PHONE` (número que recibe por la línea de pros los avisos internos: pedido nuevo, cita confirmada, sin profesional, ayuda, cancelación tardía).
 
 Despacho: `DISPATCH_SECRET` (obligatorio para que el tick funcione; cualquier cadena larga aleatoria, la misma que se guarda en Vault), `WHATSAPP_TEMPLATE_OFERTA_PRO` (nombre de la plantilla aprobada; sin ella la oferta va con botones y solo llega a pros que escribieron en las últimas 24 h) y `WHATSAPP_TEMPLATE_LANG` (`es` por defecto). Ver `claude/confia-plantillas-meta.md`.
 
@@ -55,6 +57,14 @@ Con la cita confirmada, lo que la clienta escribe en su línea llega a la pro en
 Comandos en la cita — clienta: `cita` (datos), `cancelar`, `ayuda`, `pedir`. Pro: `cita`, `ayuda`, `voy tarde, 3:30` (mueve la hora y se lo dice a la clienta; si solapa otra cita se le avisa), fotos del trabajo (se guardan en el bucket privado `job-photos/<job>/<msg>.jpg`, no se reenvían en vivo) y `listo`.
 
 `listo` exige al menos una foto (`pro_mark_ready`). Entonces la clienta recibe las fotos (URLs firmadas de 1 h) y la lista 1–5; la pro recibe la lista 1–5 sobre la clienta y después los botones Pagó / Tardó / No pagó (`ratings` dirección `pro_a_cliente`, `payment_records`; uso interno). La calificación de la clienta cierra el job (`cerrado`, garantía de `guarantee_days`); con 1 o 2 estrellas se avisa al equipo al momento. Luego comentario opcional (u Omitir). Si no califica en `client_close_hours` el cron cierra igual y la calificación se acepta después. Con el job cerrado y dentro de la garantía: `cuenta` da los datos de `pro_payout_accounts` de la pro y anota el monto que diga la clienta en `tips`; `problema` pide el motivo, abre la disputa (`open_dispute`, job `en_disputa`) y avisa al equipo. Pasada la garantía ninguna de las dos encuentra cita y el bot lo dice.
+
+## Catálogo y perfil (hito 6)
+
+`/pros?servicio={slug}&zona={slug}&dia={YYYY-MM-DD}` muestra las profesionales verificadas de un servicio en un sector, ordenadas por la regla del catálogo (`catalog_pros`: disponibles ese día primero, nuevas intercaladas una de cada tres, rating, tiempo de respuesta). Cada tarjeta: nombre público, sello Verificada (+ Certificada INFOTEP), ★ rating y trabajos, tres fotos de trabajos, "Disponible hoy 3:00 pm · mañana 10:00 am" (`catalog_next_starts`) y el botón **Pedir con {Ana}**, que abre WhatsApp con `Quiero pedir {servicio} con {slug}`: el bot lo reconoce, fija la pro preferida y sigue con la rejilla de horas filtrada a ella. Sin parámetros válidos la página ofrece elegir servicio y sector; sin pros dice "Pronto". Días con un selector de 7 días.
+
+`/pro/{slug}` es el perfil que la pro comparte en Instagram: galería, servicios con precio de tabla y un botón por servicio, disponibilidad de la semana, reseñas aprobadas. Sin foto de rostro, sin teléfono, sin nombre legal (`catalog_profile`). Los pedidos que llegan por ese enlace quedan con `source_ref = pro:{slug}`.
+
+Reseñas: el comentario de una clienta solo se publica cuando el equipo lo aprueba (`ratings.comment_status = 'aprobada'`, migración 0024). Hasta entonces el perfil dice "Todavía sin reseñas publicadas".
 
 ## Desarrollo
 

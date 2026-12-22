@@ -278,7 +278,7 @@ test('with a catalog URL and enough pros, the client can choose "Ver profesional
   assert.deepEqual(buttonIds(out), ['path:auto', 'path:catalog'])
 
   out = await c.tap('path:catalog', 'Ver profesionales')
-  assert.match(bodies(out)[0], /https:\/\/confia\.example\/pros\?servicio=s-mani&zona=naco/)
+  assert.match(bodies(out)[0], /https:\/\/confia\.example\/pros\?servicio=manicure&zona=naco/)
   assert.deepEqual(buttonIds(out), ['path:auto'])
   assert.equal(c.state, S.camino)
 
