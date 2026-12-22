@@ -1,20 +1,29 @@
 // Wires the pro bot (offers + availability) to WhatsApp, Supabase and the dispatcher.
 
-import { sendMessage, type Incoming } from '../whatsapp'
+import { sendButtons, sendList, sendMessage, type Incoming } from '../whatsapp'
+import { env } from '../env'
 import { dispatcher } from '../despacho'
+import { relay } from '../relay'
 import { supabaseProDb } from './db'
 import { handleProMessage, type ProBotDeps } from './bot'
 
-export { handleProMessage } from './bot'
+export { handleProMessage, P } from './bot'
 export type { ProBotDeps, ProDb } from './bot'
 export { parseAvailability } from './availability'
 
 export function productionProDeps(): ProBotDeps {
+  const team = env.teamAlertPhone()
   return {
     db: supabaseProDb,
-    wa: { text: (to, body) => sendMessage(to, body, 'pros') },
+    wa: {
+      text: (to, body) => sendMessage(to, body, 'pros'),
+      buttons: (to, body, buttons) => sendButtons(to, body, buttons, 'pros'),
+      list: (to, body, label, sections) => sendList(to, body, label, sections, 'pros'),
+    },
     now: () => new Date(),
     offerReply: (pro, text) => dispatcher().onProReply(pro, text),
+    relay: relay(),
+    alertTeam: team ? (text) => sendMessage(team, text, 'pros') : undefined,
   }
 }
 

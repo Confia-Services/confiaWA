@@ -127,6 +127,51 @@ export async function sendImage(to: string, url: string, caption: string | undef
   await post(line, to, { type: 'image', image: { link: url, ...(caption ? { caption: clip(caption, BODY_MAX) } : {}) } })
 }
 
+/** Media kinds a message can carry; the relay (hito 5) forwards all of them. */
+export type MediaKind = 'image' | 'audio' | 'video' | 'document' | 'sticker'
+
+/** Media already uploaded to the sending line (see uploadMedia). Audio and stickers take no caption. */
+export async function sendMediaById(to: string, kind: MediaKind, mediaId: string, caption: string | undefined, filename: string | undefined, line: Line): Promise<void> {
+  const withCaption = kind !== 'audio' && kind !== 'sticker' && caption
+  await post(line, to, {
+    type: kind,
+    [kind]: { id: mediaId, ...(withCaption ? { caption: clip(caption, BODY_MAX) } : {}), ...(kind === 'document' && filename ? { filename } : {}) },
+  })
+}
+
+export type Location = { lat: number; lng: number; name?: string; address?: string }
+
+export async function sendLocation(to: string, loc: Location, line: Line): Promise<void> {
+  await post(line, to, { type: 'location', location: { latitude: loc.lat, longitude: loc.lng, ...(loc.name ? { name: loc.name } : {}), ...(loc.address ? { address: loc.address } : {}) } })
+}
+
+/** Fetches the bytes of a media id Meta delivered in a webhook (the URL it hands out is valid for minutes). */
+export async function downloadMedia(mediaId: string): Promise<{ bytes: Buffer; mimeType: string }> {
+  const headers = { Authorization: `Bearer ${env.whatsappToken()}` }
+  const meta = await fetch(`https://graph.facebook.com/${GRAPH_VERSION}/${mediaId}`, { headers })
+  if (!meta.ok) throw new Error(`[WA] media ${mediaId}: metadata ${meta.status}`)
+  const info = (await meta.json()) as { url: string; mime_type: string }
+  const file = await fetch(info.url, { headers })
+  if (!file.ok) throw new Error(`[WA] media ${mediaId}: download ${file.status}`)
+  return { bytes: Buffer.from(await file.arrayBuffer()), mimeType: info.mime_type }
+}
+
+/** Uploads bytes to a line so they can be sent from it; returns the new media id. Media ids are per line, hence the copy. */
+export async function uploadMedia(bytes: Buffer, mimeType: string, line: Line): Promise<string> {
+  const form = new FormData()
+  form.append('messaging_product', 'whatsapp')
+  form.append('type', mimeType)
+  form.append('file', new Blob([new Uint8Array(bytes)], { type: mimeType }), 'media')
+  const res = await fetch(`https://graph.facebook.com/${GRAPH_VERSION}/${phoneIdFor(line)}/media`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${env.whatsappToken()}` },
+    body: form,
+  })
+  if (!res.ok) throw new Error(`[WA] upload to ${line}: ${res.status} ${await res.text()}`)
+  const data = (await res.json()) as { id: string }
+  return data.id
+}
+
 // ---------------------------------------------------------------------------
 // Incoming messages
 // ---------------------------------------------------------------------------
@@ -140,6 +185,9 @@ export type Incoming = {
   text: string
   /** Id of the button or list row tapped, null for typed text and media. */
   replyId: string | null
+  /** Image, audio, video, document or sticker: the media id to download, its mime type and any caption/filename. */
+  media?: { kind: MediaKind; id: string; mimeType: string; caption: string; filename?: string }
+  location?: Location
 }
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -155,9 +203,25 @@ export function parseIncoming(message: any): Incoming {
     }
     case 'button': // quick reply on a template message
       return { ...base, text: String(message.button?.text ?? '').trim(), replyId: message.button?.payload ? String(message.button.payload) : null }
+    case 'image': case 'audio': case 'video': case 'document': case 'sticker': {
+      const m = message[base.type] ?? {}
+      return {
+        ...base, text: '', replyId: null,
+        media: { kind: base.type as MediaKind, id: String(m.id ?? ''), mimeType: String(m.mime_type ?? ''), caption: String(m.caption ?? '').trim(), ...(m.filename ? { filename: String(m.filename) } : {}) },
+      }
+    }
+    case 'location': {
+      const l = message.location ?? {}
+      return { ...base, text: '', replyId: null, location: { lat: Number(l.latitude), lng: Number(l.longitude), ...(l.name ? { name: String(l.name) } : {}), ...(l.address ? { address: String(l.address) } : {}) } }
+    }
     default:
       return { ...base, text: '', replyId: null }
   }
+}
+
+/** Something the relay can forward: text, a media file or a location. */
+export function isRelayable(m: Incoming): boolean {
+  return (isTextLike(m) && m.text !== '') || !!m.media || !!m.location
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
 

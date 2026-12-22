@@ -2,9 +2,11 @@
 // in a unit test. One FakeDb plays the three database interfaces so the pieces share state like they do in Supabase.
 
 import type { Button, ListSection, Incoming } from '../lib/whatsapp'
-import type { Address, Category, Client, ClientDb, JobCard, NewRequest, OpenRequest, ProRef, Service, Session, SessionContext, Zone } from '../lib/clientes/db'
+import type { Address, Category, Client, ClientDb, DisputeOutcome, JobCard, NewRequest, OpenRequest, PayoutAccount, ProRef, Service, Session, SessionContext, Zone } from '../lib/clientes/db'
 import type { DispatchDb, NewOffer, PendingRequest, ProReply } from '../lib/despacho/db'
-import type { Block, ProDb, ProInfo } from '../lib/pros/bot'
+import type { Block, PaymentStatus, ProDb, ProInfo, ProSession } from '../lib/pros/bot'
+import type { DelayOutcome, NewMessage, ReadyOutcome, RelayDb } from '../lib/relay/db'
+import type { MediaBridge } from '../lib/relay/relay'
 import type { BotDeps, Outbox } from '../lib/clientes/bot'
 import { handleClientMessage } from '../lib/clientes/bot'
 
@@ -14,6 +16,8 @@ export type Sent =
   | { kind: 'list'; to: string; body: string; label: string; sections: ListSection[] }
   | { kind: 'template'; to: string; body: string; name: string; lang: string; params: string[]; payloads: string[] }
   | { kind: 'image'; to: string; body: string; url: string }
+  | { kind: 'media'; to: string; body: string; mediaKind: string; mediaId: string; filename?: string }
+  | { kind: 'location'; to: string; body: string; lat: number; lng: number }
 
 export class FakeWa implements Outbox {
   sent: Sent[] = []
@@ -23,9 +27,27 @@ export class FakeWa implements Outbox {
   async template(to: string, name: string, lang: string, params: string[], payloads: string[]) {
     this.sent.push({ kind: 'template', to, body: params.join(' · '), name, lang, params, payloads })
   }
-  async image(to: string, url: string, caption: string) { this.sent.push({ kind: 'image', to, body: caption, url }) }
+  async image(to: string, url: string, caption?: string) { this.sent.push({ kind: 'image', to, body: caption ?? '', url }) }
+  /** RelayOutbox name for the same thing. */
+  imageLink(to: string, url: string, caption?: string) { return this.image(to, url, caption) }
+  async media(to: string, mediaKind: string, mediaId: string, caption?: string, filename?: string) {
+    this.sent.push({ kind: 'media', to, body: caption ?? '', mediaKind, mediaId, ...(filename ? { filename } : {}) })
+  }
+  async location(to: string, loc: { lat: number; lng: number }) { this.sent.push({ kind: 'location', to, body: 'ubicación', lat: loc.lat, lng: loc.lng }) }
   /** Messages sent since the last call. */
   drain(): Sent[] { const out = this.sent; this.sent = []; return out }
+}
+
+/** Media moves between lines by id; photos land in a fake bucket. */
+export class FakeMedia implements MediaBridge {
+  transfers: { mediaId: string; to: string }[] = []
+  photos: { path: string; mediaId: string }[] = []
+  async transfer(mediaId: string, _mime: string, to: string) { this.transfers.push({ mediaId, to }); return `${mediaId}@${to}` }
+  async storePhoto(mediaId: string, _mime: string, jobId: string, messageId: string) {
+    const path = `${jobId}/${messageId}.jpg`
+    this.photos.push({ path, mediaId })
+    return path
+  }
 }
 
 // Fixtures ------------------------------------------------------------------------------------
@@ -67,19 +89,24 @@ type Req = Omit<NewRequest, 'status'> & {
   dispatchStartedAt: string | null; updateSentAt: string | null; altSentAt: string | null; paused: boolean
 }
 type Offer = { id: string; requestId: string; proId: string; rank: number; sentAt: string; expiresAt: string; response: string | null; slotAt: string }
-type Job = { id: string; requestId: string; proId: string; offerId: string; status: string; scheduledAt: string; durationMin: number; cancelledBy: string | null }
+type Job = {
+  id: string; requestId: string; proId: string; offerId: string; status: string; scheduledAt: string; durationMin: number; cancelledBy: string | null
+  completedAt?: string | null; closedAt?: string | null; guaranteeUntil?: string | null
+}
+type Rating = { jobId: string; direction: 'cliente_a_pro' | 'pro_a_cliente'; score: number; comment: string | null }
+type Dispute = { jobId: string; openedBy: string; reason: string; status: string }
 type BlockRow = Block & { id: string; proId: string }
 
 const YES = /^\s*(si|sí|s|ok|oka|okey|dale|voy|va|claro|de una|listo|acepto)\s*[!.]*\s*$/i
 const NO = /^\s*(no|nel|no puedo|no voy|paso|nop|no gracias)\s*[!.]*\s*$/i
 const strip = (s: string) => s.replace(/[ÁÉÍÓÚáéíóú]/g, (c) => 'AEIOUaeiou'['ÁÉÍÓÚáéíóú'.indexOf(c)])
 
-export class FakeDb implements ClientDb, DispatchDb, ProDb {
+export class FakeDb implements ClientDb, DispatchDb, ProDb, RelayDb {
   /** The clock the dispatch functions use (the SQL uses now()). */
   clock: () => Date = () => NOW
   settingsRows: Record<string, unknown> = {
     consent_version: '2026-12-v1', terms_url: '', catalog_min_pros: 3,
-    offer_ttl_min: 5, dispatch_update_min: 10, dispatch_alt_min: 20, dispatch_escalate_min: 30, late_cancel_hours: 2,
+    offer_ttl_min: 5, dispatch_update_min: 10, dispatch_alt_min: 20, dispatch_escalate_min: 30, late_cancel_hours: 2, guarantee_days: 7,
   }
   clients = new Map<string, Client>() // by waId
   sessions = new Map<string, Session>()
@@ -103,6 +130,14 @@ export class FakeDb implements ClientDb, DispatchDb, ProDb {
   offers: Offer[] = []
   jobs: Job[] = []
   blocks: BlockRow[] = []
+  messages: NewMessage[] = []
+  photos: { jobId: string; path: string }[] = []
+  ratings: Rating[] = []
+  tips: { jobId: string; amount: number }[] = []
+  disputes: Dispute[] = []
+  payments: { jobId: string; status: PaymentStatus }[] = []
+  payouts: Record<string, PayoutAccount> = {}
+  proSessions = new Map<string, ProSession>()
   private seq = 0
 
   id(prefix: string) { return `${prefix}-${++this.seq}` }
@@ -179,6 +214,80 @@ export class FakeDb implements ClientDb, DispatchDb, ProDb {
     const hours = Number(this.settingsRows.late_cancel_hours ?? 2)
     const late = new Date(j.scheduledAt).getTime() - this.now().getTime() < hours * 3600_000
     return { late, proPhone: this.proInfo[j.proId].phone, scheduledAt: j.scheduledAt }
+  }
+  async recentJob(clientId: string) {
+    const today = sdDate(this.nowIso())
+    const live = this.jobs
+      .filter((j) => ['esperando_cliente', 'cerrado', 'en_disputa'].includes(j.status) && this.req(j.requestId).clientId === clientId)
+      .filter((j) => !j.guaranteeUntil || j.guaranteeUntil >= today)
+      .sort((a, b) => (b.completedAt ?? b.scheduledAt).localeCompare(a.completedAt ?? a.scheduledAt))
+    return live.length ? this.card(live[0]) : null
+  }
+  private upsertRating(jobId: string, direction: Rating['direction'], score: number) {
+    const r = this.ratings.find((x) => x.jobId === jobId && x.direction === direction)
+    if (r) r.score = score
+    else this.ratings.push({ jobId, direction, score, comment: null })
+  }
+  async ratePro(jobId: string, score: number) {
+    this.upsertRating(jobId, 'cliente_a_pro', score)
+    const j = this.jobs.find((x) => x.id === jobId)
+    if (j && j.status === 'esperando_cliente') this.closeJob(j)   // trg_rating_closes
+  }
+  private closeJob(j: Job) {
+    j.status = 'cerrado'
+    j.closedAt = this.nowIso()
+    j.guaranteeUntil = sdDate(new Date(this.now().getTime() + Number(this.settingsRows.guarantee_days ?? 7) * 86400_000).toISOString())
+  }
+  async commentRating(jobId: string, comment: string) {
+    const r = this.ratings.find((x) => x.jobId === jobId && x.direction === 'cliente_a_pro')
+    if (r) r.comment = comment
+  }
+  async declareTip(jobId: string, amount: number) {
+    this.tips = this.tips.filter((t) => t.jobId !== jobId).concat({ jobId, amount })
+  }
+  async openDispute(jobId: string, reason: string): Promise<DisputeOutcome> {
+    const j = this.jobs.find((x) => x.id === jobId)
+    if (!j || !['cerrado', 'en_disputa'].includes(j.status)) return 'not_closed'
+    if (j.status === 'en_disputa') return 'already'
+    if (!j.guaranteeUntil || j.guaranteeUntil < sdDate(this.nowIso())) return 'expired'
+    this.disputes.push({ jobId, openedBy: 'cliente', reason, status: 'abierta' })
+    j.status = 'en_disputa'
+    return 'ok'
+  }
+  async payoutAccount(proId: string) { return this.payouts[proId] ?? null }
+
+  // RelayDb -------------------------------------------------------------------------------------
+  async jobForPro(proId: string) {
+    const live = this.jobs.filter((j) => j.proId === proId && (j.status === 'aceptado' || j.status === 'activo'))
+      .sort((a, b) => (a.status === 'activo' ? -1 : 0) - (b.status === 'activo' ? -1 : 0) || a.scheduledAt.localeCompare(b.scheduledAt))
+    return live.length ? this.card(live[0]) : null
+  }
+  async recordMessage(m: NewMessage) {
+    this.messages.push(m)
+    if (!m.blocked && (m.direction === 'cliente_a_pro' || m.direction === 'pro_a_cliente')) {
+      const j = this.jobs.find((x) => x.id === m.jobId)
+      if (j && j.status === 'aceptado') j.status = 'activo'   // trg_message_activates_job
+    }
+  }
+  async addJobPhoto(jobId: string, path: string) {
+    this.photos.push({ jobId, path })
+    return this.photos.filter((p) => p.jobId === jobId).length
+  }
+  async photoLinks(jobId: string) { return this.photos.filter((p) => p.jobId === jobId).map((p) => `https://signed/${p.path}`) }
+  async markReady(jobId: string): Promise<ReadyOutcome> {
+    const j = this.jobs.find((x) => x.id === jobId)
+    if (!j || !['aceptado', 'activo'].includes(j.status)) return 'not_open'
+    if (!this.photos.some((p) => p.jobId === jobId)) return 'no_photos'
+    j.status = 'esperando_cliente'; j.completedAt = this.nowIso()
+    return 'ok'
+  }
+  async delayJob(jobId: string, atIso: string): Promise<DelayOutcome> {
+    const j = this.jobs.find((x) => x.id === jobId)
+    if (!j || !['aceptado', 'activo'].includes(j.status)) return 'not_open'
+    const s = new Date(atIso).getTime(), e = s + j.durationMin * 60_000
+    if (this.jobs.some((o) => o.id !== j.id && o.proId === j.proId && o.status !== 'cancelado' && new Date(o.scheduledAt).getTime() < e && new Date(o.scheduledAt).getTime() + o.durationMin * 60_000 > s)) return 'overlap'
+    j.scheduledAt = atIso
+    return 'ok'
   }
 
   // DispatchDb ----------------------------------------------------------------------------------
@@ -293,6 +402,10 @@ export class FakeDb implements ClientDb, DispatchDb, ProDb {
       clientId: r.clientId, clientWa: wa, clientName: client?.firstName ?? '',
       addressLine: this.addressRows.find((a) => a.id === r.addressId)?.line ?? null,
       zoneName: this.zoneRows.find((z) => z.id === r.zoneId)?.name ?? '',
+      photos: this.photos.filter((p) => p.jobId === j.id).length,
+      completedAt: j.completedAt ?? null, closedAt: j.closedAt ?? null, guaranteeUntil: j.guaranteeUntil ?? null,
+      ratedByClient: this.ratings.some((x) => x.jobId === j.id && x.direction === 'cliente_a_pro'),
+      ratedByPro: this.ratings.some((x) => x.jobId === j.id && x.direction === 'pro_a_cliente'),
     }
   }
   async setClientSession(waId: string, _clientId: string, state: string, context: Record<string, unknown>) {
@@ -326,6 +439,11 @@ export class FakeDb implements ClientDb, DispatchDb, ProDb {
   async availability(proId: string, fromIso: string): Promise<Block[]> {
     return this.blocks.filter((b) => b.proId === proId && b.endsAt > fromIso).sort((a, b) => a.startsAt.localeCompare(b.startsAt)).map((b) => ({ startsAt: b.startsAt, endsAt: b.endsAt }))
   }
+  openJob(proId: string) { return this.jobForPro(proId) }
+  async getProSession(waId: string) { return this.proSessions.get(waId) ?? null }
+  async saveProSession(waId: string, _proId: string, state: string, context: Record<string, unknown>) { this.proSessions.set(waId, { state, context: { ...context } }) }
+  async rateClient(jobId: string, score: number) { this.upsertRating(jobId, 'pro_a_cliente', score) }
+  async recordPayment(jobId: string, status: PaymentStatus) { this.payments = this.payments.filter((p) => p.jobId !== jobId).concat({ jobId, status }) }
 
   // Seeds ---------------------------------------------------------------------------------------
 
@@ -382,6 +500,10 @@ export class Conversation {
 
   say(text: string) { return this.deliver({ type: 'text', text }) }
   tap(replyId: string, title = replyId) { return this.deliver({ type: 'interactive', text: title, replyId }) }
+  media(kind: 'image' | 'audio' | 'video' | 'document' | 'sticker', id: string, caption = '') {
+    return this.deliver({ type: kind, media: { kind, id, mimeType: kind === 'image' ? 'image/jpeg' : `${kind}/x`, caption } })
+  }
+  location(lat: number, lng: number) { return this.deliver({ type: 'location', location: { lat, lng } }) }
 
   get state() { return this.db.sessions.get(this.from)?.state }
   get ctx() { return (this.db.sessions.get(this.from)?.context ?? {}) as Record<string, unknown> }

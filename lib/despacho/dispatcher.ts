@@ -79,7 +79,8 @@ const PRO = {
     ]
     if (c.notes) lines.push(`Notas de la clienta: ${c.notes}`)
     lines.push(`Precio acordado: ${formatPrice(c.price)}, te lo paga la clienta al terminar.`)
-    lines.push('Tú coordinas con ella la llegada. Si surge algo, escribe *ayuda*.')
+    lines.push('Ella te escribe por aquí y tú le respondes por este chat; ninguna ve el número de la otra. Si vas tarde: *voy tarde, 3:30*.')
+    lines.push('Al terminar, manda al menos una foto del trabajo y escribe *listo*. Si surge algo, *ayuda*.')
     return lines.join('\n')
   },
 }
@@ -99,7 +100,7 @@ const CLI = {
       '✔ Confirmado.',
       `${pro} · Verificada · ${badge}`,
       `${capitalizeFirst(when)} · ${c.serviceName} · ${formatPrice(c.price)}`,
-      `Si necesitas cancelar la cita, escribe *cancelar*. Para hablar con nuestro equipo, escribe *ayuda*.`,
+      `Puedes escribirle a ${pro} por aquí: lo que mandes (texto, fotos, audios, ubicación) se lo pasamos con tu nombre. Para cancelar, escribe *cancelar*; para nuestro equipo, *ayuda*.`,
     ].join('\n')
   },
 }

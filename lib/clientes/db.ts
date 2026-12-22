@@ -66,7 +66,19 @@ export interface ClientDb {
   activeJob(clientId: string): Promise<JobCard | null>
   /** §2.11: cancels on the client's behalf. Null when the job was not cancellable any more. */
   cancelJobByClient(jobId: string): Promise<{ late: boolean; proPhone: string; scheduledAt: string } | null>
+  // closing (§2.12)
+  /** Her most recent job awaiting her rating or closed within the guarantee (what cuenta / problema act on). */
+  recentJob(clientId: string): Promise<JobCard | null>
+  /** 1–5 for the pro; the database closes the job. */
+  ratePro(jobId: string, score: number): Promise<void>
+  commentRating(jobId: string, comment: string): Promise<void>
+  declareTip(jobId: string, amount: number): Promise<void>
+  openDispute(jobId: string, reason: string): Promise<DisputeOutcome>
+  payoutAccount(proId: string): Promise<PayoutAccount | null>
 }
+
+export type DisputeOutcome = 'ok' | 'expired' | 'already' | 'not_closed'
+export type PayoutAccount = { bank: string; accountType: string | null; accountNumber: string; holderName: string }
 
 // ---------------------------------------------------------------------------
 // Supabase implementation
@@ -337,6 +349,36 @@ export const supabaseClientDb: ClientDb = {
   },
 
   activeJob: (clientId) => fetchJobCard({ clientId }),
+  recentJob: (clientId) => fetchJobCard({ clientId, closed: true }),
+
+  async ratePro(jobId, score) {
+    const { error } = await supabase().from('ratings').upsert({ job_id: jobId, direction: 'cliente_a_pro', score }, { onConflict: 'job_id,direction' })
+    if (error) fail('ratePro', error)
+  },
+
+  async commentRating(jobId, comment) {
+    const { error } = await supabase().from('ratings').update({ comment }).eq('job_id', jobId).eq('direction', 'cliente_a_pro')
+    if (error) fail('commentRating', error)
+  },
+
+  async declareTip(jobId, amount) {
+    const { error } = await supabase().from('tips').upsert({ job_id: jobId, amount, declared_at: new Date().toISOString() }, { onConflict: 'job_id' })
+    if (error) fail('declareTip', error)
+  },
+
+  async openDispute(jobId, reason) {
+    const { data, error } = await supabase().rpc('open_dispute', { p_job: jobId, p_by: 'cliente', p_reason: reason })
+    if (error) fail('openDispute', error)
+    return data as DisputeOutcome
+  },
+
+  async payoutAccount(proId) {
+    const { data, error } = await supabase().from('pro_payout_accounts').select('bank, account_type, account_number, holder_name').eq('pro_id', proId).maybeSingle()
+    if (error) fail('payoutAccount', error)
+    if (!data) return null
+    const r = data as { bank: string; account_type: string | null; account_number: string; holder_name: string }
+    return { bank: r.bank, accountType: r.account_type, accountNumber: r.account_number, holderName: r.holder_name }
+  },
 
   async cancelJobByClient(jobId) {
     const { data, error } = await supabase().rpc('cancel_job_by_client', { p_job: jobId })

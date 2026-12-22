@@ -56,6 +56,13 @@ export type JobCard = {
   clientName: string
   addressLine: string | null
   zoneName: string
+  /** Closing (hito 5): photos the pro sent, when she said listo, when it closed, guarantee and who has rated. */
+  photos: number
+  completedAt: string | null
+  closedAt: string | null
+  guaranteeUntil: string | null
+  ratedByClient: boolean
+  ratedByPro: boolean
 }
 
 export interface DispatchDb {
@@ -124,6 +131,7 @@ type JobCardRow = {
   pro_id: string; pro_phone: string; pro_name: string; pro_photo_url: string | null; pro_rating: string | number | null
   pro_rating_count: number | string; pro_jobs_closed: number | string
   client_id: string; client_wa: string | null; client_name: string; address_line: string | null; zone_name: string
+  photos?: number; completed_at: string | null; closed_at: string | null; guarantee_until: string | null; rated_by_client?: boolean; rated_by_pro?: boolean
 }
 
 export function toJobCard(r: JobCardRow): JobCard {
@@ -133,11 +141,19 @@ export function toJobCard(r: JobCardRow): JobCard {
     proId: r.pro_id, proPhone: r.pro_phone, proName: r.pro_name, proPhotoUrl: r.pro_photo_url, proRating: num(r.pro_rating),
     proRatingCount: Number(r.pro_rating_count ?? 0), proJobsClosed: Number(r.pro_jobs_closed ?? 0),
     clientId: r.client_id, clientWa: r.client_wa, clientName: r.client_name, addressLine: r.address_line, zoneName: r.zone_name,
+    photos: Number(r.photos ?? 0), completedAt: r.completed_at, closedAt: r.closed_at, guaranteeUntil: r.guarantee_until,
+    ratedByClient: !!r.rated_by_client, ratedByPro: !!r.rated_by_pro,
   }
 }
 
-export async function fetchJobCard(args: { jobId?: string; clientId?: string }): Promise<JobCard | null> {
-  const { data, error } = await supabase().rpc('job_card', { p_job: args.jobId ?? null, p_client: args.clientId ?? null })
+/**
+ * One card: by job id; the client's open appointment; the pro's open appointment; or, with `closed`, the client's most
+ * recent job still under guarantee (what `cuenta` and `problema` act on).
+ */
+export async function fetchJobCard(args: { jobId?: string; clientId?: string; proId?: string; closed?: boolean }): Promise<JobCard | null> {
+  const { data, error } = await supabase().rpc('job_card', {
+    p_job: args.jobId ?? null, p_client: args.clientId ?? null, p_pro: args.proId ?? null, p_closed: args.closed ?? false,
+  })
   if (error) fail('jobCard', error)
   const row = (data as JobCardRow[] | null)?.[0]
   return row ? toJobCard(row) : null

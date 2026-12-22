@@ -4,13 +4,14 @@ Confía Services · bot de WhatsApp (Next.js 15 + Supabase).
 
 - `app/api/webhook/route.ts` — webhook de la Cloud API: verificación (GET), firma, deduplicación, y reparto por línea: registro de la pro (números) o bot del cliente (POST).
 - `app/api/dispatch/tick/route.ts` — un paso de despacho por minuto (lo llama pg_cron desde Supabase con `Authorization: Bearer $DISPATCH_SECRET`).
-- `lib/clientes/` — bot del cliente (spec §2.1–2.9, 2.11): `bot.ts` máquina de estados con botones y listas, `db.ts` acceso a Supabase detrás de una interfaz, `format.ts` fechas/horas/precios en español, `index.ts` cableado real.
+- `lib/clientes/` — bot del cliente (spec §2.1–2.12): `bot.ts` máquina de estados con botones y listas, `db.ts` acceso a Supabase detrás de una interfaz, `format.ts` fechas/horas/precios en español, `index.ts` cableado real.
 - `lib/despacho/` — despacho (spec §4): `dispatcher.ts` ofertas una a una, temporizadores, alternativas, escalado y confirmación; `db.ts` las funciones SQL de 0022 detrás de una interfaz; `index.ts` cableado real.
-- `lib/pros/` — lo que hace una pro registrada en su línea: responder sí/no a una oferta (`bot.ts` → despachador) y declarar disponibilidad en texto libre (`availability.ts`).
-- `lib/whatsapp.ts` — envío de texto, botones y listas por línea (`pros` / `clientes`), normalización de mensajes entrantes y verificación de firma.
+- `lib/pros/` — lo que hace una pro registrada en su línea: responder sí/no a una oferta (`bot.ts` → despachador), declarar disponibilidad en texto libre (`availability.ts`), hablar con su clienta por el relay, mandar fotos del trabajo y `listo`, `voy tarde`, y calificar a la clienta al cerrar.
+- `lib/relay/` — relay y cierre (spec §2.10–2.12): `relay.ts` reenvío con nombre, bloqueo de teléfonos y llamadas, fotos del trabajo, `listo`, `voy tarde`; `db.ts` mensajes, fotos, `pro_mark_ready` / `pro_delay_job`; `index.ts` cableado real (descarga y re-subida de media entre líneas, fotos a Storage).
+- `lib/whatsapp.ts` — envío de texto, botones, listas, media y ubicación por línea (`pros` / `clientes`), descarga y subida de media, normalización de mensajes entrantes y verificación de firma.
 - `lib/supabase.ts` — sesiones (`bot_sessions`), menús desde `categories` / `zones`, eventos crudos (`channel_events`), alta de pros.
 - `lib/env.ts` — variables de entorno con nombres canónicos y fallbacks.
-- `tests/` — pruebas del cliente, del despacho y del bot de la pro con base de datos y WhatsApp falsos (`npm test`).
+- `tests/` — pruebas del cliente, del despacho, del relay y cierre, y del bot de la pro con base de datos y WhatsApp falsos (`npm test`).
 - `supabase/` — migraciones, seed y prueba local del esquema. Ver `claude/confia-db-README.md`.
 - `claude/` — CLAUDE.md es la fuente de verdad del producto; `confia-cliente-spec-v1.md` es la especificación del área del cliente.
 
@@ -46,6 +47,14 @@ select vault.create_secret('<el mismo valor que DISPATCH_SECRET en Vercel>', 'di
 ```
 
 Disponibilidad de la pro, en su línea y en texto libre: `disponible mañana 9 a 1`, `disponible lunes de 2 a 6 y de 7 a 8`, `no disponible mañana`, `disponibilidad`. Sin bloques declarados no recibe ofertas.
+
+## Relay y cierre (hito 5)
+
+Con la cita confirmada, lo que la clienta escribe en su línea llega a la pro en la suya con su nombre delante (`Laura: …`) y al revés (`Ana: …`); ninguna ve el número de la otra. Viajan texto, audios, videos, documentos, stickers y ubicación: la media se descarga de una línea y se sube a la otra (los ids de media son por número). Un mensaje con teléfono dominicano, una tira de 10+ dígitos o un pedido de llamada (`llámame`, `tu número`, `whatsapp`) se bloquea en ambos sentidos con un aviso al que lo escribió y queda registrado con `blocked_reason`. Todo mensaje queda en `messages` (se borra el contenido a los `message_retention_days`). El primer mensaje reenviado pasa el job de `aceptado` a `activo`.
+
+Comandos en la cita — clienta: `cita` (datos), `cancelar`, `ayuda`, `pedir`. Pro: `cita`, `ayuda`, `voy tarde, 3:30` (mueve la hora y se lo dice a la clienta; si solapa otra cita se le avisa), fotos del trabajo (se guardan en el bucket privado `job-photos/<job>/<msg>.jpg`, no se reenvían en vivo) y `listo`.
+
+`listo` exige al menos una foto (`pro_mark_ready`). Entonces la clienta recibe las fotos (URLs firmadas de 1 h) y la lista 1–5; la pro recibe la lista 1–5 sobre la clienta y después los botones Pagó / Tardó / No pagó (`ratings` dirección `pro_a_cliente`, `payment_records`; uso interno). La calificación de la clienta cierra el job (`cerrado`, garantía de `guarantee_days`); con 1 o 2 estrellas se avisa al equipo al momento. Luego comentario opcional (u Omitir). Si no califica en `client_close_hours` el cron cierra igual y la calificación se acepta después. Con el job cerrado y dentro de la garantía: `cuenta` da los datos de `pro_payout_accounts` de la pro y anota el monto que diga la clienta en `tips`; `problema` pide el motivo, abre la disputa (`open_dispute`, job `en_disputa`) y avisa al equipo. Pasada la garantía ninguna de las dos encuentra cita y el bot lo dice.
 
 ## Desarrollo
 

@@ -1,5 +1,5 @@
 -- Smoke test for the booking model (0020/0021/0022): three fictitious verified pros, availability blocks, bookable starts,
--- catalog order, dispatch (offers, sí/no, races, client cancellation), overlap protection, relay routing, demand without
+-- catalog order, dispatch (offers, sí/no, races, client cancellation), overlap protection, relay and closing, demand without
 -- offer and WhatsApp identities. Runs inside a transaction and rolls back, so the catalog fingerprint printed by
 -- run_local.sh is unaffected.
 begin;
@@ -300,5 +300,72 @@ end $$;
 insert into pro_payout_accounts (pro_id, bank, account_type, account_number, holder_name)
   values ('22222222-2222-2222-2222-222222222222', 'Banreservas', 'ahorros', '0000000000', 'Beatriz Pérez');
 
-select 'smoke 0020/0021/0022: all assertions passed' as result;
+-- relay and closing (0023, §2.10–2.12): Bea's appointment with the second client ------------------------------
+insert into requests (id, client_id, service_id, zone_id, address_id, requested_at) values
+  ('bbbbbbbb-0000-0000-0000-000000000005', 'aaaaaaaa-0000-0000-0000-000000000002', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688',
+   '21053102-d6ed-428c-a567-1f73eac07130', 'aaaaaaaa-0000-0000-0000-000000000012', pg_temp.sd('16:00'));
+insert into dispatch_offers (id, request_id, pro_id, rank, expires_at, response, responded_at) values
+  ('cccccccc-0000-0000-0000-000000000006', 'bbbbbbbb-0000-0000-0000-000000000005', '22222222-2222-2222-2222-222222222222', 1, now() + interval '5 min', 'si', now());
+insert into jobs (id, request_id, pro_id, offer_id) values
+  ('dddddddd-0000-0000-0000-000000000005', 'bbbbbbbb-0000-0000-0000-000000000005', '22222222-2222-2222-2222-222222222222', 'cccccccc-0000-0000-0000-000000000006');
+do $$
+declare c record; j uuid := 'dddddddd-0000-0000-0000-000000000005';
+begin
+  select * into c from job_card(null, null, '22222222-2222-2222-2222-222222222222');
+  assert c.job_id = j and c.photos = 0 and not c.rated_by_client, 'card by pro: her open job';
+  assert (select job_id from job_card(null, 'aaaaaaaa-0000-0000-0000-000000000002')) = j, 'card by client: the open job';
+  assert not exists (select 1 from job_card(null, 'aaaaaaaa-0000-0000-0000-000000000002', null, true)), 'nothing closed yet';
+
+  -- relay: the first exchanged message activates the job
+  insert into messages (job_id, direction, type, body) values (j, 'cliente_a_pro', 'text', 'Ya estoy en casa, el portero te abre');
+  assert (select status from jobs where id = j) = 'activo', 'first relayed message → activo';
+  assert relay_block_reason('llámame al 809-555-1234') = 'telefono', 'phone number blocked';
+  assert relay_block_reason('mejor llámame') = 'llamada', 'call request blocked';
+  assert relay_block_reason('subo en 5 min') is null, 'logistics pass';
+
+  -- voy tarde
+  assert pro_delay_job(j, pg_temp.sd('16:30')) = 'ok', 'delay accepted';
+  assert (select scheduled_at from jobs where id = j) = pg_temp.sd('16:30'), 'start moved';
+  assert (select ends_at from jobs where id = j) = pg_temp.sd('17:30'), 'end follows the start';
+
+  -- listo needs a photo
+  assert pro_mark_ready(j) = 'no_photos', 'listo without photos is refused';
+  insert into job_photos (job_id, url) values (j, 'job-photos/' || j || '/1.jpg');
+  assert pro_mark_ready(j) = 'ok', 'listo with a photo';
+  assert (select status from jobs where id = j) = 'esperando_cliente', 'waiting for the client';
+  assert pro_mark_ready(j) = 'not_open', 'second listo is a no-op';
+  assert (select photos from job_card(j)) = 1, 'card counts the photo';
+  assert (select job_id from job_card(null, 'aaaaaaaa-0000-0000-0000-000000000002', null, true)) = j, 'closed-scope card finds the job awaiting rating';
+  assert pro_delay_job(j, pg_temp.sd('17:00')) = 'not_open', 'no delay after listo';
+
+  -- problema before the rating: not closed yet
+  assert open_dispute(j, 'cliente', 'x') = 'not_closed', 'no dispute while waiting for the rating';
+
+  -- the client rates → closed with guarantee
+  insert into ratings (job_id, direction, score, comment) values (j, 'cliente_a_pro', 5, null);
+  assert (select status from jobs where id = j) = 'cerrado', 'rating closes the job';
+  assert (select guarantee_until from jobs where id = j) = (now() + interval '7 days')::date, '7-day guarantee';
+  assert (select rated_by_client and not rated_by_pro from job_card(j)), 'card knows who rated';
+  update ratings set comment = 'Excelente, muy puntual' where job_id = j and direction = 'cliente_a_pro';
+  insert into ratings (job_id, direction, score) values (j, 'pro_a_cliente', 5);
+  insert into payment_records (job_id, status) values (j, 'pago');
+  insert into tips (job_id, amount) values (j, 200);
+  assert (select rated_by_pro from job_card(j)), 'pro rated the client';
+  assert (select job_id from job_card(null, 'aaaaaaaa-0000-0000-0000-000000000002', null, true)) = j, 'closed job still under guarantee is found for cuenta/problema';
+  assert not exists (select 1 from job_card(null, null, '22222222-2222-2222-2222-222222222222')), 'the pro is free again';
+
+  -- problema inside the guarantee
+  assert open_dispute(j, 'cliente', 'La uña se levantó al día siguiente') = 'ok', 'dispute opened';
+  assert (select status from jobs where id = j) = 'en_disputa', 'job in dispute';
+  assert open_dispute(j, 'cliente', 'otra vez') = 'already', 'one open dispute per job';
+  update disputes set status = 'resuelta_cliente' where job_id = j;
+  assert (select status from jobs where id = j) = 'cerrado', 'resolving the dispute closes the job again';
+
+  -- guarantee expired
+  update jobs set guarantee_until = current_date - 1 where id = j;
+  assert open_dispute(j, 'cliente', 'tarde') = 'expired', 'no dispute after the guarantee';
+  assert not exists (select 1 from job_card(null, 'aaaaaaaa-0000-0000-0000-000000000002', null, true)), 'expired job is out of the closed scope';
+end $$;
+
+select 'smoke 0020/0021/0022/0023: all assertions passed' as result;
 rollback;

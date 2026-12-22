@@ -10,7 +10,7 @@ Estado del plan de siete hitos de `confia-cliente-spec-v1.md` §7 al cerrar el h
 | 2. Migración 0020 | Hecho y en prod | Hora exacta por solicitud (`requests.requested_at`), bloques de disponibilidad de la pro, un trabajo a la vez sin cola ni veto, slug y nombre público de la pro, consentimiento del cliente, cuenta de la pro para propinas, zonas con ciudad, `available_starts`, `catalog_pros`, vistas `pro_stats` / `pro_card`. |
 | 3. Bot de la clienta: pedido | Hecho y en prod (0021) | Registro (nombre + consentimiento) y pedido completo con botones y listas: servicio → sector → dirección → camino → día y hora → notas → resumen → `requests`. Deep link del catálogo, etiquetas de origen, demanda sin oferta, cancelación, cambios en el resumen, clienta conocida (forma mínima). |
 | 4. Despacho + bot de la pro | Hecho y en prod (0022) | Ofertas una a una por ranking, sí/no de la pro, expiración, temporizadores (10/20/30 min), alternativas de hora, pregunta a la clienta si su preferida dice no, confirmación en las dos líneas con foto, cancelación de la cita por la clienta con aviso a la pro. Tick por minuto desde Supabase (pg_cron + pg_net + Vault). La pro declara disponibilidad en texto libre. |
-| 5. Relay y cierre | Pendiente | Mensajes, fotos y audios reenviados entre pro y clienta con bloqueo de teléfonos; `listo` + fotos; rating; propina; disputa. Plantillas `confirmacion_pro`, `cancelacion_pro`, `confirmacion_cliente`, `trabajo_terminado`. |
+| 5. Relay y cierre | Hecho, migración 0023 pendiente de aplicar en prod | Mensajes, audios, videos, documentos y ubicación reenviados entre pro y clienta con el nombre delante; teléfonos y pedidos de llamada bloqueados en ambos sentidos; fotos del trabajo guardadas en Storage; `listo` (exige foto) → la clienta recibe las fotos y califica 1–5 + comentario; 1–2 estrellas avisan al equipo; `cuenta` (datos de la pro para propina, monto anotado); `problema` (disputa dentro de la garantía de 7 días, aviso al equipo); `voy tarde, 3:30`; la pro califica a la clienta y marca Pagó / Tardó / No pagó. Sin plantillas nuevas: todo ocurre dentro de la ventana de 24 h. |
 | 6. Catálogo y perfil | Pendiente | Página web de profesionales por servicio y sector con botón "Pedir con…" que vuelve al bot. Solo necesita 0020 y portafolios aprobados; puede ir en paralelo. |
 | 7. Clienta conocida y recordatorios | Pendiente | "Lo mismo", "Mis citas", `recordatorio_cita`, `recordatorio_rating`, `zona_abierta`. |
 
@@ -18,18 +18,19 @@ Commits en `claude/modest-goldberg-6r16k9` (PR #2, abierto contra `main`): `210d
 
 ## 2. Pruebas
 
-Tres capas, todas en verde al cerrar el hito 4.
+Tres capas, todas en verde al cerrar el hito 5.
 
-**Pruebas de Node** (`npm test`): 40 casos que recorren conversaciones completas contra una base de datos y un WhatsApp falsos (`tests/fakes.ts`). Un solo objeto falso implementa las tres interfaces de datos (clienta, despacho, pro), así que una prueba puede hacer el pedido como clienta, responder como pro y ver lo que recibe cada lado.
+**Pruebas de Node** (`npm test`): 52 casos que recorren conversaciones completas contra una base de datos y un WhatsApp falsos (`tests/fakes.ts`). Un solo objeto falso implementa las cuatro interfaces de datos (clienta, despacho, pro, relay), así que una prueba puede hacer el pedido como clienta, responder como pro y ver lo que recibe cada lado.
 
 | Archivo | Casos | Qué cubre |
 |---|---|---|
 | `tests/clientes.test.ts` | 17 | Registro completo, deep link, etiquetas de origen, sin oferta, día sin horas, servicios con antelación, catálogo, clienta conocida, cambios en el resumen, cancelar, hora ocupada entre lista y toque, categoría de un solo servicio. |
 | `tests/despacho.test.ts` | 17 | Primera oferta con botones y con plantilla, sí → cita + confirmaciones, no → siguiente pro, texto libre rebotado, expiración a los 5 min, temporizadores 10/20/30, elegir otra hora, mantener o cancelar, preferida dice no (otra, catálogo, cancelar), sin candidatas desde el inicio, carrera de solape, respuesta tardía, cita (info, ayuda, cancelar con aviso a la pro), cancelación tardía, clienta que vuelve con cita confirmada. |
+| `tests/relay.test.ts` | 12 | Bloqueo de teléfonos y llamadas (texto y captions), parser de `voy tarde`, mensajes en ambos sentidos con nombre y activación del job, media y ubicación reenviadas con re-subida, `cita` / `ayuda` en las dos líneas, `voy tarde` con aviso y solape, fotos + `listo` + rating + comentario + `cuenta` + propina + cierre de la pro (rating de clienta, pago), rating bajo con alerta y `problema` → disputa, garantía vencida, rating tras el cierre automático y sesión perdida, pro sin cita. |
 | `tests/pros.test.ts` | 4 | Parser de disponibilidad (días, horas, rangos, am/pm, fechas), número desconocido no se maneja, declarar / ver / fusionar / borrar bloques, ayuda y pro pendiente. |
 | `tests/whatsapp.test.ts` | 2 | Normalización de mensajes entrantes (texto, botón, lista, plantilla, media) y verificación de firma. |
 
-**Smoke SQL** (`supabase/tests/run_local.sh`): reconstruye toda la base en un Postgres local (0000 → 0011–0022 → seed) y ejecuta `smoke.sql` con 83 aserciones: rejilla de horas, catálogo, candidatas y ofertas, sí/no, carrera de solape, solicitud cerrada, re-hora pregunta a las mismas pros, disponibilidad fusionada y borrada, cancelación de la clienta normal y tardía, solape de jobs, relay, demanda sin oferta, identidades. Se revierte al final.
+**Smoke SQL** (`supabase/tests/run_local.sh`): reconstruye toda la base en un Postgres local (0000 → 0011–0023 → seed) y ejecuta `smoke.sql` con 113 aserciones: rejilla de horas, catálogo, candidatas y ofertas, sí/no, carrera de solape, solicitud cerrada, re-hora pregunta a las mismas pros, disponibilidad fusionada y borrada, cancelación de la clienta normal y tardía, solape de jobs, relay (bloqueo, activación del job), `voy tarde`, `listo` con y sin foto, rating que cierra con garantía, propina, disputa y resolución, garantía vencida, demanda sin oferta, identidades. Se revierte al final.
 
 **Compilación**: `npx tsc --noEmit` y `npx next build` sin errores (rutas `/api/webhook` y `/api/dispatch/tick`).
 
@@ -38,6 +39,8 @@ Lo que **no** está probado todavía: nada contra WhatsApp real ni contra `confi
 ## 3. Pendiente de tu lado (Javi)
 
 - Vercel: `DISPATCH_SECRET`; fusionar PR #2 para que despliegue.
+- Supabase: aplicar la migración 0023 en `confia-prod` (relay y cierre); hasta entonces el webhook desplegado no debe llevar el hito 5.
+- Meta: las fotos del trabajo y la media reenviada usan `GET /{media-id}` y `POST /{phone-id}/media` con el mismo token; comprobar que el token del sistema tiene `whatsapp_business_messaging` (ya lo necesita para enviar).
 - Supabase Vault: `dispatch_tick_url` y `dispatch_secret` (README, sección Despacho).
 - Meta: enviar la plantilla `oferta_pro` (`claude/confia-plantillas-meta.md`); al aprobarse, `WHATSAPP_TEMPLATE_OFERTA_PRO=oferta_pro`.
 - Pros: al menos dos verificadas en una zona activa que declaren disponibilidad. Sin bloques no hay ofertas.

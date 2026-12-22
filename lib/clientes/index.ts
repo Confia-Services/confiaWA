@@ -4,6 +4,7 @@ import { sendButtons, sendList, sendMessage, type Incoming } from '../whatsapp'
 import { env } from '../env'
 import { supabaseClientDb } from './db'
 import { dispatcher } from '../despacho'
+import { relay } from '../relay'
 import { handleClientMessage, type BotDeps } from './bot'
 
 export { handleClientMessage, parseEntryHint } from './bot'
@@ -26,6 +27,7 @@ export function productionDeps(): BotDeps {
     alertTeam: team ? (text) => sendMessage(team, text, 'pros') : undefined,
     dispatch: dispatcher(),
     notifyPro: (to, text) => sendMessage(to, text, 'pros'),
+    relay: relay(),
   }
 }
 

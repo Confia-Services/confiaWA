@@ -33,13 +33,13 @@ Nueva solicitud: {{1}} · {{2}} {{3}} · {{4}} · {{5}}. Clienta: {{6}}. ¿Puede
 
 | Plantilla | Línea | Hito | Variables |
 |---|---|---|---|
-| `confirmacion_pro` | Pros | 5 | servicio, día, hora, dirección, notas |
+| `confirmacion_pro` | Pros | 5 → no necesaria | servicio, día, hora, dirección, notas. La pro acaba de responder la oferta: está en ventana y la confirmación va como mensaje normal. |
 | `cancelacion_pro` | Pros | 5 | día, hora. Hoy el aviso de cancelación va como texto normal (la pro acaba de responder la oferta, así que suele estar en ventana). |
 | `franjas_hoy` | Pros | 5 | — · botones Mañana / Tarde / Hoy no |
 | `confirmacion_cliente` | Clientes | 5 | nombre pro, rating, día, hora, servicio, precio · con imagen. En el hito 4 la confirmación va como mensaje normal: la clienta acaba de pedir, está en ventana. |
 | `seguimos_buscando` | Clientes | 5 | — |
 | `alternativas` | Clientes | 5 | hasta 3 horas |
 | `recordatorio_cita` | Clientes | 7 | nombre pro, hora, servicio |
-| `trabajo_terminado` | Clientes | 5 | nombre pro · con imagen · botones 1–5 |
+| `trabajo_terminado` | Clientes | 5 → respaldo | nombre pro · con imagen · botones 1–5. En el hito 5 el aviso va como mensaje normal (fotos + lista 1–5): la clienta está en ventana porque la pro acaba de estar en su casa. Solo haría falta si el `listo` llega más de 24 h después del último mensaje de la clienta. |
 | `recordatorio_rating` | Clientes | 7 | nombre pro |
 | `zona_abierta` | Clientes | 7 | sector, categoría |

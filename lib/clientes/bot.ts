@@ -1,5 +1,5 @@
-// Client bot: registration, order and what the client sees during dispatch (spec claude/confia-cliente-spec-v1.md
-// §2.1–2.9 and §2.11; hitos 3–4).
+// Client bot: registration, order, dispatch as the client sees it, the relay with her pro and the close (spec
+// claude/confia-cliente-spec-v1.md §2.1–2.12; hitos 3–5).
 //
 // The flow is "ask for what is missing": `next()` looks at the session context and asks the first question that
 // has no answer yet (service → zone → address → path → day/hour → notes → summary). Editing a field only clears it
@@ -9,8 +9,9 @@
 // All I/O goes through `BotDeps` so the whole conversation can be exercised in tests without WhatsApp or Supabase.
 
 import type { Button, ListSection, Incoming } from '../whatsapp'
-import type { ClientDb, Service, SessionContext, Zone } from './db'
+import type { ClientDb, JobCard, Service, SessionContext, Zone } from './db'
 import { DISPATCH_IDS } from '../despacho/dispatcher'
+import { parseRating, ratingSections, type ForwardResult } from '../relay/relay'
 import { addDays, capitalize, dateInTz, formatDayLong, formatDayShort, formatHour, formatPrice, formatWhen, normalize, publicName } from './format'
 
 // ---------------------------------------------------------------------------
@@ -39,6 +40,8 @@ export interface BotDeps {
   }
   /** A message to a pro on the pros line (cancellation notice, §2.11). `to` is her wa_id (digits). */
   notifyPro?(to: string, text: string): Promise<void>
+  /** The relay (hito 5): forwards what she writes inside her appointment to the pro. Without it, `cita` info is shown. */
+  relay?: { fromClient(job: JobCard, m: Incoming): Promise<ForwardResult> }
 }
 
 // ---------------------------------------------------------------------------
@@ -64,8 +67,12 @@ export const S = {
   despachoCancelar: 'despacho.cancelar',
   despachoAlternativas: 'despacho.alternativas', // set by the dispatcher (§2.9)
   despachoPreferida: 'despacho.preferida',       // set by the dispatcher (§2.9)
-  cita: 'cita',                                  // set by the dispatcher on confirmation
+  cita: 'cita',                                  // set by the dispatcher on confirmation; relay lives here
   citaCancelar: 'cita.cancelar',
+  cierreRating: 'cierre.rating',                 // set by the relay when the pro says listo
+  cierreComentario: 'cierre.comentario',
+  cierrePropina: 'cierre.propina',
+  cierreProblema: 'cierre.problema',
   idle: 'idle',
 } as const
 
@@ -100,6 +107,7 @@ export type Ctx = {
   notes?: string | null
   request_id?: string
   job_id?: string
+  pro_name?: string
   menu?: MenuItem[]
 }
 
@@ -190,6 +198,24 @@ const MSG = {
   jobKept: 'Perfecto, tu cita sigue en pie.',
   helpRequested: 'Nuestro equipo te escribe en breve.',
   proCancelNotice: (when: string) => `La cita de ${when} fue cancelada por la clienta.`,
+  // relay (§2.10)
+  relayBlocked: 'Por seguridad, las conversaciones se mantienen aquí. Si necesitas algo urgente, escribe *ayuda*.',
+  relayUnsupported: 'Por aquí puedo pasarle a la profesional texto, fotos, audios, videos y tu ubicación.',
+  // close (§2.12)
+  rateAgain: (pro: string) => `¿Cómo te fue con ${pro}? Califica del 1 al 5.`,
+  rateLabel: 'Calificar',
+  askComment: (pro: string) => `¡Gracias! ¿Quieres dejarle un comentario a ${pro}? Escríbelo o pulsa Omitir.`,
+  closed: (pro: string) =>
+    `Listo. Si quieres dejarle propina a ${pro}, escribe *cuenta* y te paso sus datos. Tienes 7 días de garantía: si algo no quedó bien, escribe *problema*.`,
+  payout: (pro: string, a: { bank: string; accountType: string | null; accountNumber: string; holderName: string }) =>
+    `Datos de ${pro} para la propina:\n${a.bank}${a.accountType ? ` · ${a.accountType}` : ''} · ${a.accountNumber}\nTitular: ${a.holderName}\nSi le dejas propina, dime el monto para anotarlo.`,
+  noPayout: (pro: string) => `${pro} todavía no registró una cuenta para propinas. Puedes dársela en efectivo.`,
+  tipNoted: (amount: string, pro: string) => `¡Gracias! Anotado: ${amount} para ${pro}.`,
+  askProblem: 'Cuéntame qué pasó.',
+  problemOpened: 'Nuestro equipo lo revisa y te escribe hoy.',
+  problemExpired: 'La garantía de 7 días de esa cita ya venció. Si quieres, escribe *ayuda* y nuestro equipo te escribe.',
+  problemAlready: 'Ya tenemos tu reclamo abierto; nuestro equipo te escribe hoy.',
+  noRecentJob: 'No encuentro una cita reciente tuya. Si necesitas algo, escribe *ayuda*.',
 }
 
 const BTN = {
@@ -212,6 +238,7 @@ const BTN = {
   cancelYes: { id: 'cancel:yes', title: 'Sí, cancelar' },
   cancelNo: { id: 'cancel:no', title: 'No' },
   newAddress: { id: 'addr:new', title: 'Otra dirección' },
+  skipComment: { id: 'comment:skip', title: 'Omitir' },
 }
 
 // ---------------------------------------------------------------------------
@@ -809,16 +836,24 @@ async function onPreferred(f: Flow) {
   await f.say(MSG.chooseButton)
 }
 
-/** A confirmed appointment: info, `cancelar`, `ayuda`, or a new order with `pedir`. */
+/**
+ * A confirmed appointment (§2.10): `cita` shows it, `cancelar`, `ayuda` and `pedir` are commands; anything else
+ * (text, photo, audio, location) goes to the pro through the relay with her name in front.
+ */
 async function onCita(f: Flow) {
   const job = await f.db.activeJob(f.ctx.client_id!)
   if (!job) {
     await f.set(S.idle, { ...CLEAR_ORDER, job_id: undefined })
     return startOrder(f)
   }
+  if (job.status === 'esperando_cliente') return askRating(f, job)
   const t = normalize(f.m.text)
   const when = formatWhen(job.scheduledAt, f.today)
   const pro = publicName(job.proName)
+  if (t === 'cita' || t === 'mi cita') {
+    await f.say(MSG.citaInfo(pro, when))
+    return
+  }
   if (t === 'cancelar') {
     await f.buttons(S.citaCancelar, MSG.confirmCancelJob(when, pro), [BTN.cancelYes, BTN.cancelNo], { job_id: job.jobId })
     return
@@ -832,7 +867,124 @@ async function onCita(f: Flow) {
     await f.set(S.idle, { ...CLEAR_ORDER, job_id: undefined })
     return startOrder(f)
   }
-  await f.say(MSG.citaInfo(pro, when))
+  if (!f.deps.relay) {
+    await f.say(MSG.citaInfo(pro, when))
+    return
+  }
+  const r = await f.deps.relay.fromClient(job, f.m)
+  if (r.kind === 'blocked') await f.say(MSG.relayBlocked)
+  else if (r.kind === 'unsupported') await f.say(MSG.relayUnsupported)
+}
+
+// ---------------------------------------------------------------------------
+// Close (§2.12): rating → comment → tip / problem
+// ---------------------------------------------------------------------------
+
+async function askRating(f: Flow, job: JobCard) {
+  const pro = publicName(job.proName)
+  await f.list(S.cierreRating, MSG.rateAgain(pro), MSG.rateLabel, ratingSections(), { ...CLEAR_ORDER, job_id: job.jobId, pro_name: pro })
+}
+
+async function onRating(f: Flow) {
+  const t = normalize(f.m.text)
+  const jobId = f.ctx.job_id
+  const pro = f.ctx.pro_name ?? 'la profesional'
+  if (t === 'ayuda') return onHelp(f)
+  const score = parseRating(f.choice(), f.m.text)
+  if (!score || !jobId) {
+    await f.list(S.cierreRating, MSG.rateAgain(pro), MSG.rateLabel, ratingSections())
+    return
+  }
+  await f.db.ratePro(jobId, score)
+  if (score <= 2 && f.deps.alertTeam) {
+    await f.deps.alertTeam(`QC: ${f.ctx.first_name ?? ''} calificó ${score}/5 a ${pro}\njob ${jobId}`)
+  }
+  await f.buttons(S.cierreComentario, MSG.askComment(pro), [BTN.skipComment])
+}
+
+async function onComment(f: Flow) {
+  const pro = f.ctx.pro_name ?? 'la profesional'
+  const text = f.m.text.trim()
+  if (f.choice() !== BTN.skipComment.id && text && normalize(text) !== 'omitir' && f.ctx.job_id) {
+    await f.db.commentRating(f.ctx.job_id, text)
+  }
+  await f.set(S.idle, { ...CLEAR_ORDER, job_id: undefined, pro_name: undefined })
+  await f.say(MSG.closed(pro))
+}
+
+/** `cuenta`: the pro's account for a tip (§2.12). Returns false when there is no recent job to tip. */
+async function onCuenta(f: Flow): Promise<boolean> {
+  const job = await f.db.recentJob(f.ctx.client_id!)
+  if (!job) return false
+  const pro = publicName(job.proName)
+  const account = await f.db.payoutAccount(job.proId)
+  if (!account) {
+    await f.set(S.idle)
+    await f.say(MSG.noPayout(pro))
+    return true
+  }
+  await f.set(S.cierrePropina, { job_id: job.jobId, pro_name: pro })
+  await f.say(MSG.payout(pro, account))
+  return true
+}
+
+async function onTip(f: Flow) {
+  const amount = parseAmount(f.m.text)
+  const jobId = f.ctx.job_id
+  const pro = f.ctx.pro_name ?? 'la profesional'
+  await f.set(S.idle, { job_id: undefined, pro_name: undefined })
+  if (amount && jobId) {
+    await f.db.declareTip(jobId, amount)
+    await f.say(MSG.tipNoted(formatPrice(amount), pro))
+    return
+  }
+  // Not an amount: treat it as a fresh message.
+  return handleClientMessage(f.m, f.deps)
+}
+
+/** `problema`: a dispute inside the guarantee (§2.12). Returns false when there is no recent job. */
+async function onProblema(f: Flow): Promise<boolean> {
+  const job = await f.db.recentJob(f.ctx.client_id!)
+  if (!job) return false
+  await f.set(S.cierreProblema, { job_id: job.jobId, pro_name: publicName(job.proName) })
+  await f.say(MSG.askProblem)
+  return true
+}
+
+async function onProblemReason(f: Flow) {
+  const reason = f.m.text.trim()
+  const jobId = f.ctx.job_id
+  const pro = f.ctx.pro_name ?? 'la profesional'
+  if (!reason) {
+    await f.say(MSG.askProblem)
+    return
+  }
+  await f.set(S.idle, { job_id: undefined, pro_name: undefined })
+  const outcome = jobId ? await f.db.openDispute(jobId, reason) : 'not_closed'
+  if (outcome === 'expired') {
+    await f.say(MSG.problemExpired)
+    return
+  }
+  if (outcome === 'already') {
+    await f.say(MSG.problemAlready)
+    return
+  }
+  // 'ok', or a job not closed yet: the team hears about it either way.
+  if (f.deps.alertTeam) await f.deps.alertTeam(`Problema (${outcome}): ${f.ctx.first_name ?? ''} · ${pro}\n${reason}\njob ${jobId ?? '?'}`)
+  await f.say(MSG.problemOpened)
+}
+
+async function onHelp(f: Flow) {
+  if (f.deps.alertTeam) await f.deps.alertTeam(`Ayuda: ${f.ctx.first_name ?? ''} (wa ${f.wa}) · estado ${f.state}\n${f.m.text}`)
+  await f.say(MSG.helpRequested)
+}
+
+/** "200", "RD$200", "200 pesos", "1,500" → 200 / 1500; null otherwise. */
+function parseAmount(text: string): number | null {
+  const m = /^\s*(?:rd\$?|\$)?\s*(\d{1,3}(?:[.,]\d{3})*|\d+)(?:[.,]\d{1,2})?\s*(?:pesos|rd\$?)?\s*$/i.exec(text)
+  if (!m) return null
+  const n = parseInt(m[1].replace(/[.,]/g, ''), 10)
+  return n > 0 ? n : null
 }
 
 async function onCitaCancel(f: Flow) {
@@ -898,6 +1050,17 @@ export async function handleClientMessage(m: Incoming, deps: BotDeps): Promise<v
       await f.set(S.cita, { job_id: job.jobId })
       return onCita(f)
     }
+    const cmd = normalize(m.text)
+    if (cmd === 'cuenta' || cmd === 'propina') {
+      if (await onCuenta(f)) return
+      await f.say(MSG.noRecentJob)
+      return
+    }
+    if (cmd === 'problema' || cmd === 'reclamo' || cmd === 'queja') {
+      if (await onProblema(f)) return
+      await f.say(MSG.noRecentJob)
+      return
+    }
     await f.set(S.idle)
     return startOrder(f)
   }
@@ -931,6 +1094,10 @@ export async function handleClientMessage(m: Incoming, deps: BotDeps): Promise<v
     case S.despachoPreferida: return onPreferred(f)
     case S.cita: return onCita(f)
     case S.citaCancelar: return onCitaCancel(f)
+    case S.cierreRating: return onRating(f)
+    case S.cierreComentario: return onComment(f)
+    case S.cierrePropina: return onTip(f)
+    case S.cierreProblema: return onProblemReason(f)
     default:
       // Unknown state (e.g. from a future hito rolled back): start over without losing the client.
       await f.set(S.idle, {})

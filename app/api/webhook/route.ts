@@ -183,7 +183,6 @@ Si tiene alguna duda, comuníquese con nuestro equipo.`,
 
   nonText: `Solo procesamos mensajes de texto. Por favor escriba su respuesta.`,
 
-  nonTextCliente: `Por ahora solo puedo leer texto. Escríbeme tu respuesta, por favor.`,
 
   error: `Hubo un problema procesando su mensaje. Por favor intente de nuevo.`,
 }
@@ -474,22 +473,23 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    if (!isTextLike(message)) {
-      // Media (audio, images, location) only means something inside a relay (hito 5).
-      await sendMessage(phone, line === 'clientes' ? MSG.nonTextCliente : MSG.nonText, line)
-      return new Response('OK', { status: 200 })
-    }
-
     if (line === 'clientes') {
-      // Registration and order flow: lib/clientes (spec claude/confia-cliente-spec-v1.md §2).
-      if (message.text || message.replyId) await clientBot(message)
+      // Registration, order, dispatch answers, relay and close: lib/clientes (spec claude/confia-cliente-spec-v1.md §2).
+      // Media and locations go through too: inside an appointment the bot forwards them to the pro.
+      if (message.text || message.replyId || message.media || message.location) await clientBot(message)
       return new Response('OK', { status: 200 })
     }
 
-    // Pros line. A registered pro (any status) gets the pro bot: offers (sí/no) and availability — lib/pros.
+    // Pros line. A registered pro (any status) gets the pro bot: offers, availability, relay, listo — lib/pros.
+    if (await proBot(message)) return new Response('OK', { status: 200 })
+
+    if (!isTextLike(message)) {
+      // Someone registering sent media: the registration menus are text only.
+      await sendMessage(phone, MSG.nonText, line)
+      return new Response('OK', { status: 200 })
+    }
     const text = message.text
     if (!text) return new Response('OK', { status: 200 })
-    if (await proBot(message)) return new Response('OK', { status: 200 })
 
     // Anyone else is registering: numbered text menus.
     const conv = await getConversation(line, phone)
