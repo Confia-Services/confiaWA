@@ -218,7 +218,7 @@ const MSG = {
   payout: (pro: string, a: { bank: string; accountType: string | null; accountNumber: string; holderName: string }) =>
     `Datos de ${pro} para la propina:\n${a.bank}${a.accountType ? ` · ${a.accountType}` : ''} · ${a.accountNumber}\nTitular: ${a.holderName}\nSi le dejas propina, dime el monto para anotarlo.`,
   noPayout: (pro: string) => `${pro} todavía no registró una cuenta para propinas. Puedes dársela en efectivo.`,
-  tipNoted: (amount: string, pro: string) => `¡Gracias! Anotado: ${amount} para ${pro}.`,
+  tipNoted: (amount: string, pro: string) => `¡Gracias! Anotado: ${amount} para ${pro.replace(/\.$/, "")}.`,
   askProblem: 'Cuéntame qué pasó.',
   problemOpened: 'Nuestro equipo lo revisa y te escribe hoy.',
   problemExpired: 'La garantía de 7 días de esa cita ya venció. Si quieres, escribe *ayuda* y nuestro equipo te escribe.',

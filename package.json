@@ -8,6 +8,7 @@
     "start": "next start",
     "lint": "next lint",
     "test": "tsc -p tests/tsconfig.json && node --test '.test-dist/tests/*.test.js'",
+    "demo": "tsc -p tests/tsconfig.json && node .test-dist/tests/demo.js",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
