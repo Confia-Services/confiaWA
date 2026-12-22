@@ -48,6 +48,8 @@ export interface ProBotDeps {
     progress(job: JobCard, step: ProgressStep): Promise<ProgressOutcome>
   }
   alertTeam?(text: string): Promise<void>
+  /** Single-number mode: one line appended to *ayuda* telling a pro how to switch to her client chat. */
+  roleHint?: string
 }
 
 /** Pro-side session states (bot_sessions, line pros). Anything else counts as idle. */
@@ -164,13 +166,13 @@ export async function handleProMessage(m: Incoming, deps: ProBotDeps): Promise<b
     await say(MSG.noJob)
     return true
   }
-  await say(MSG.help(pro.status === 'verificada'))
+  await say(MSG.help(pro.status === 'verificada') + (deps.roleHint ? `\n\n${deps.roleHint}` : ''))
   return true
 }
 
 async function onAvailability(cmd: NonNullable<ReturnType<typeof parseAvailability>>, deps: ProBotDeps, pro: ProInfo, to: string, today: string) {
   const say = (body: string) => deps.wa.text(to, body)
-  if (cmd.kind === 'help') return say(MSG.help(pro.status === 'verificada'))
+  if (cmd.kind === 'help') return say(MSG.help(pro.status === 'verificada') + (deps.roleHint ? `\n\n${deps.roleHint}` : ''))
   if (cmd.kind === 'invalid') return say(cmd.reason === 'day' ? MSG.invalidDay : MSG.invalidHours)
   if (cmd.kind === 'show') {
     const blocks = await deps.db.availability(pro.id, deps.now().toISOString())

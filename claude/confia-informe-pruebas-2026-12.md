@@ -40,7 +40,7 @@ Todo el detalle por hito está en `claude/confia-resumen-hitos-2026-12.md`; la s
 
 ## 3. Cómo funciona
 
-**Un webhook, uno o dos números.** Meta manda cada mensaje a `POST /api/webhook`. Con dos números, el código sabe de cuál vino por el `phone_number_id` y lo entrega al bot que corresponde. Con uno solo (como ahora), decide por quién escribe: pro registrada → bot de la pro; clienta registrada o en registro → bot de la clienta; número nuevo → menú 1/2, donde el 2 lo hace clienta.
+**Un webhook, uno o dos números.** Meta manda cada mensaje a `POST /api/webhook`. Con dos números, el código sabe de cuál vino por el `phone_number_id` y lo entrega al bot que corresponde. Con uno solo (como ahora), decide por quién escribe: a un número nuevo le pregunta si es profesional o quiere un servicio y guarda la respuesta en `wa_roles`; después cada mensaje va al bot de ese lado. Quien es las dos cosas cambia con *modo cliente* / *modo profesional*.
 
 **Supabase es la única fuente de verdad.** Los bots no guardan nada en memoria: el estado de cada conversación está en `bot_sessions` (estado + contexto), cada mensaje relevante en `messages`, y las reglas de negocio (quién puede ver qué, transiciones de la cita, quién encaja con una solicitud) son funciones SQL que el código llama. Por eso Vercel puede reiniciarse sin perder nada y por eso las mismas reglas se prueban en SQL y en Node.
 
@@ -48,7 +48,7 @@ Todo el detalle por hito está en `claude/confia-resumen-hitos-2026-12.md`; la s
 
 **El viaje de la clienta, estado por estado.**
 
-1. **Registro.** Escribe cualquier cosa → (con un solo número, menú 1/2 y elige 2) → el bot pide el nombre → pide consentimiento (Acepto / Más información). Con eso existe en `clients`.
+1. **Registro.** Escribe cualquier cosa → (con un solo número, la pregunta de rol: pulsa **Quiero un servicio**) → el bot pide el nombre → pide consentimiento (Acepto / Más información). Con eso existe en `clients`.
 2. **Pedido.** Lista de categorías → lista de servicios → lista de sectores → dirección en texto → (si hay ≥ 3 pros para ese servicio y sector y `CATALOG_BASE_URL` está puesta) "Primera disponible" o "Ver profesionales" → Hoy / Mañana / Otra fecha → lista de horas libres (según la disponibilidad real de las pros) → notas u Omitir → resumen → **Pedir**. Se crea un `request` con hora exacta.
 3. **Despacho.** El tick ofrece la solicitud a la mejor pro disponible a esa hora (rating, tiempo de respuesta, nuevas intercaladas). La pro tiene 5 minutos para decir sí o no. Si dice no o no responde, pasa a la siguiente. A los 10 min la clienta recibe "seguimos buscando"; a los 20, otras horas; a los 30, escala al equipo. Si la clienta pidió una pro concreta (deep link del catálogo o "Lo mismo de antes") y esa pro dice no, se le pregunta si acepta otra.
 4. **Confirmación.** Las dos líneas reciben la cita. La clienta ve el nombre público, sello, rating y la foto de la pro; la pro ve la dirección y el nombre de la clienta. Ninguna ve el teléfono de la otra.
@@ -74,7 +74,7 @@ En Vercel, variables de entorno (marcadas para Production y Preview):
 | `TEAM_ALERT_PHONE` | tu número, solo dígitos, para recibir los avisos internos |
 | `WHATSAPP_PHONE_ID_CLIENTES` | **dejar vacío** mientras haya un solo número (decisión 22 dic). Si se pone igual al de pros, el código lo trata igual que vacío. Con un segundo número, su phone number id |
 
-**Un solo número:** pro y clienta escriben al mismo número. El webhook distingue por quién escribe: una pro registrada entra al bot de la pro; un número nuevo recibe el menú "1 Registrarme como profesional / 2 Solicitar un servicio", y el 2 lo convierte en clienta (desde ahí, todo lo que escriba va al bot de la clienta). Un mismo teléfono no puede ser pro y clienta a la vez.
+**Un solo número:** pro y clienta escriben al mismo número. A un teléfono nuevo el bot le pregunta "¿Qué eres?" con dos botones, **Soy profesional** / **Quiero un servicio**, guarda la respuesta y desde ahí todo lo que escriba va al bot de ese lado. Una pro ya registrada entra directo al bot de la pro. Un mismo teléfono puede ser las dos cosas: cambia de chat escribiendo *modo cliente* o *modo profesional* (la pro lo ve en *ayuda*). Los botones Sí / No de una oferta llegan siempre al lado pro, esté en el modo que esté.
 
 En Supabase (SQL Editor, proyecto `confia-prod`), activar el tick:
 
@@ -130,8 +130,8 @@ Escribe exactamente lo de la columna izquierda y comprueba lo de la derecha.
 
 | Paso | Tú escribes / pulsas | Debe pasar |
 |---|---|---|
-| 1 | `Hola` | Menú de bienvenida: "1 Registrarme como profesional / 2 Solicitar un servicio" (con un solo número; con dos, directo al paso 2) |
-| 1b | `2` | "¡Hola! Soy Confía… ¿Cómo te llamas?" |
+| 1 | `Hola` | "¡Hola! Soy Confía… ¿Qué eres?" con botones **Soy profesional** / **Quiero un servicio** (solo con un número; con dos, directo al paso 2) |
+| 1b | **Quiero un servicio** | "¡Hola! Soy Confía… ¿Cómo te llamas?" |
 | 2 | tu nombre | Texto de consentimiento con botones **Acepto** / **Más información** |
 | 3 | **Acepto** | "¡Listo!" y la lista de servicios (Uñas, Peluquería, Barbería, Maquillaje) |
 | 4 | Uñas → Manicure | Lista de sectores (Naco, Piantini) |
@@ -194,10 +194,10 @@ Todo corre en local sin tocar Meta ni Supabase: la base se reconstruye desde cer
 
 | Capa | Comando | Resultado |
 |---|---|---|
-| Base de datos: 0000 → 0011–0025 → seed + `smoke.sql` | `supabase/tests/run_local.sh` | **149 aserciones, todas pasan** (`smoke 0020/…/0025: all assertions passed`) |
-| Bots y páginas (Node) | `npm test` | **65 pruebas, 65 pasan**: clientes 19 · despacho 17 · relay 13 · catálogo 6 · recordatorios 4 · pros 4 · whatsapp 2 |
+| Base de datos: 0000 → 0011–0026 → seed + `smoke.sql` | `supabase/tests/run_local.sh` | **151 aserciones, todas pasan** (`smoke 0020/…/0026: all assertions passed`) |
+| Bots y páginas (Node) | `npm test` | **69 pruebas, 69 pasan**: clientes 19 · despacho 17 · relay 13 · catálogo 6 · recordatorios 4 · pros 4 · roles 3 · whatsapp 3 |
 | Tipos y build de Next | `npx tsc --noEmit`, `npx next build` | Sin errores. Rutas `/pros`, `/pro/[slug]`, `/api/webhook`, `/api/dispatch/tick` |
-| Migraciones en `confia-prod` | aplicadas 0020–0025 | Registradas en `supabase_migrations.schema_migrations`; funciones y columnas verificadas tras cada una |
+| Migraciones en `confia-prod` | aplicadas 0020–0026 | Registradas en `supabase_migrations.schema_migrations`; funciones y columnas verificadas tras cada una |
 | Claves | escaneo del repo | Ninguna clave real en el código ni en `.env.example` |
 
 **Capturas de las páginas** (render de prueba con datos ficticios, ancho de teléfono): `claude/capturas/catalogo.png` y `claude/capturas/perfil.png`.

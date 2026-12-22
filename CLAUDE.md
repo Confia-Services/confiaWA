@@ -163,7 +163,7 @@ Anclas de mercado a domicilio en SD (sep 2026): brushing RD$800–1,500 · manic
 - [ ] Mínimo de fotos de portafolio y regla de rostro/consentimiento.
 - [ ] Dominio (conflicto confia.do).
 - [ ] Estructura societaria (SRL en evaluación).
-- [x] Pro WhatsApp-first, sin app en v0. Relay con dos números (22 dic 2026: arranque y pruebas con **un solo número**; quien escribe elige «profesional» o «servicio» en el menú de bienvenida y el webhook enruta por remitente. El segundo número se activa con `WHATSAPP_PHONE_ID_CLIENTES`). Cola secuencial (máx. 2). Sin llamadas. Cierre con fotos + rating + propina sugerida. Despacho uno a uno por disponibilidad.
+- [x] Pro WhatsApp-first, sin app en v0. Relay con dos números (22 dic 2026: arranque y pruebas con **un solo número**; a un teléfono nuevo el bot le pregunta si es profesional o quiere un servicio, guarda el rol y enruta por remitente; quien es las dos cosas cambia con *modo cliente* / *modo profesional*. El segundo número se activa con `WHATSAPP_PHONE_ID_CLIENTES`). Cola secuencial (máx. 2). Sin llamadas. Cierre con fotos + rating + propina sugerida. Despacho uno a uno por disponibilidad.
 - [x] Registro obligatorio del cliente (nombre, teléfono, dirección) + rating del cliente por las pros + registro de pago, uso interno.
 - [ ] Servicios para el hogar (plomería, electricidad, etc.): fuera del lanzamiento. Vuelven solo por decisión escrita aquí.
 

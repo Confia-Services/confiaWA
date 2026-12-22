@@ -1,12 +1,12 @@
 import { NextRequest } from 'next/server'
-import { sendMessage, verifySignature, lineForPhoneId, parseIncoming, isTextLike, singleNumber, type Line } from '@/lib/whatsapp'
+import { sendButtons, sendMessage, verifySignature, lineForPhoneId, parseIncoming, isTextLike, singleNumber, type Incoming, type Line } from '@/lib/whatsapp'
 import { clientBot, isClient } from '@/lib/clientes'
-import { proBot } from '@/lib/pros'
+import { proBot, isRegisteredPro } from '@/lib/pros'
+import { ROLE_BTN, ROLE_MSG, decideRoute, parseRoleChoice, parseRoleSwitch, supabaseRoleDb } from '@/lib/roles'
 import {
   getConversation,
   createConversation,
   updateConversation,
-  deleteConversation,
   getActiveCategories,
   getActiveZones,
   recordEvent,
@@ -402,6 +402,75 @@ async function handleDone(c: Ctx) {
   await sendMessage(c.phone, MSG.alreadyRegistered, c.line)
 }
 
+// ---------------------------------------------------------------------------
+// Shared number (single-number mode, 0026)
+// ---------------------------------------------------------------------------
+
+const OK = () => new Response('OK', { status: 200 })
+const asText = (m: Incoming, text: string): Incoming => ({ id: m.id, from: m.from, type: 'text', text, replyId: null })
+
+/** Pro registration without the old 1/2 menu: the role question already answered it. */
+async function startProRegistration(phone: string, line: Line) {
+  const conv = (await getConversation(line, phone)) ?? (await createConversation(line, phone))
+  if (conv.step === 'MENU') await routeStep({ line, phone, text: '1', conv })
+}
+
+/**
+ * Both audiences on one number. Order: an explicit switch ("modo cliente" / "modo profesional"); then the remembered
+ * role, or the side the phone is already registered on; a brand-new phone gets the role question with two buttons.
+ */
+async function handleSharedNumber(message: Incoming, phone: string, line: Line): Promise<Response> {
+  const roles = supabaseRoleDb
+  const text = message.text ?? ''
+
+  const sw = parseRoleSwitch(text)
+  if (sw) {
+    await roles.set(phone, sw)
+    if (sw === 'cliente') {
+      await sendMessage(phone, ROLE_MSG.nowClient, line)
+      if (!(await isClient(phone))) await clientBot(asText(message, 'hola'))
+    } else {
+      await sendMessage(phone, ROLE_MSG.nowPro, line)
+      if (!(await proBot(asText(message, 'ayuda')))) await startProRegistration(phone, line)
+    }
+    return OK()
+  }
+
+  const [role, isPro, client] = await Promise.all([roles.get(phone), isRegisteredPro(phone), isClient(phone)])
+  const route = decideRoute({ role, isPro, isClient: client, replyId: message.replyId })
+
+  if (route === 'ask') {
+    const choice = parseRoleChoice(message)
+    if (!choice) {
+      await sendButtons(phone, ROLE_MSG.ask, [ROLE_BTN.pro, ROLE_BTN.cliente], line)
+      return OK()
+    }
+    await roles.set(phone, choice)
+    if (choice === 'cliente') await clientBot(asText(message, 'hola'))
+    else await startProRegistration(phone, line)
+    return OK()
+  }
+
+  if (!role) await roles.set(phone, route) // inferred from an existing registration: remember it
+
+  if (route === 'cliente') {
+    if (message.text || message.replyId || message.media || message.location) await clientBot(message)
+    return OK()
+  }
+
+  // Pro side: a registered pro gets the pro bot; otherwise she is registering (numbered text menus below).
+  if (await proBot(message)) return OK()
+  if (!isTextLike(message)) {
+    await sendMessage(phone, MSG.nonText, line)
+    return OK()
+  }
+  if (!text) return OK()
+  const conv = await getConversation(line, phone)
+  if (!conv || conv.step === 'MENU') await startProRegistration(phone, line)
+  else await routeStep({ line, phone, text, conv })
+  return OK()
+}
+
 async function routeStep(c: Ctx) {
   switch (c.conv.step) {
     case 'MENU': return handleMenu(c)
@@ -481,15 +550,11 @@ export async function POST(req: NextRequest) {
       return new Response('OK', { status: 200 })
     }
 
+    // One number for both audiences (0026): route by who writes, not by which number it arrived on.
+    if (singleNumber()) return await handleSharedNumber(message, phone, line)
+
     // Pros line. A registered pro (any status) gets the pro bot: offers, availability, relay, listo — lib/pros.
     if (await proBot(message)) return new Response('OK', { status: 200 })
-
-    // One number for both audiences: a known client (or one mid-registration) gets the client bot on this same number.
-    const single = singleNumber()
-    if (single && (await isClient(phone))) {
-      if (message.text || message.replyId || message.media || message.location) await clientBot(message)
-      return new Response('OK', { status: 200 })
-    }
 
     if (!isTextLike(message)) {
       // Someone registering sent media: the registration menus are text only.
@@ -504,10 +569,6 @@ export async function POST(req: NextRequest) {
     if (!conv) {
       await createConversation(line, phone)
       await sendMessage(phone, MSG.welcome, line)
-    } else if (single && conv.step === 'MENU' && text === '2') {
-      // "Solicitar un servicio" on the shared number: this phone is a client from now on (lib/clientes keeps its own session).
-      await deleteConversation(line, phone)
-      await clientBot(message)
     } else {
       await routeStep({ line, phone, text, conv })
     }

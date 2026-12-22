@@ -101,12 +101,6 @@ export async function createConversation(
   return rowToConv(row as Record<string, unknown>)
 }
 
-/** Drops a registration conversation, e.g. when the sender turns out to be a client (single-number mode). */
-export async function deleteConversation(line: Line, phone: string) {
-  const { error } = await supabase().from('bot_sessions').delete().match(sessionKey(line, phone))
-  if (error) console.error('deleteConversation error:', error)
-}
-
 export async function updateConversation(line: Line, phone: string, step: Step, fields?: ConvFields) {
   const patch: Record<string, unknown> = { state: step, updated_at: new Date().toISOString() }
 

@@ -30,6 +30,7 @@ supabase/
     0024_catalog_pages.sql      páginas públicas: ratings.comment_status (reseñas aprobadas) · catalog_next_starts · catalog_profile · catalog_zones ·
                                 catalog_services · dispatch_pending con service_slug (22 dic 2026)
     0025_known_client_reminders.sql
+- `20261227000000_0026_wa_roles.sql` — un solo número de WhatsApp para pros y clientas: `wa_roles(wa_id, role)` guarda a qué bot habla cada teléfono (pregunta de rol al primer mensaje; cambio con *modo cliente* / *modo profesional*). Con dos números la app la ignora. (22 dic 2026)
                                 clienta conocida y recordatorios: client_last_order · jobs.on_way_at / arrived_at + pro_job_progress ·
                                 jobs.reminder_sent_at / rating_reminder_sent_at · reminder_due_at · reminders_due · reminder_mark_sent ·
                                 job_card con las marcas · setting cita_reminder_hours (22 dic 2026)

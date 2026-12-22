@@ -28,7 +28,7 @@ Las de `.env.example`. Los nombres antiguos del primer despliegue siguen funcion
 | `WHATSAPP_PHONE_ID` | `WHATSAPP_PHONE_ID_PROS` |
 | `WEBHOOK_VERIFY_TOKEN` | `WHATSAPP_VERIFY_TOKEN` |
 
-**Un solo número (modo de arranque).** Si `WHATSAPP_PHONE_ID_CLIENTES` no está o es igual a `WHATSAPP_PHONE_ID_PROS`, las dos audiencias comparten el número y el webhook enruta por quién escribe: pro registrada → bot de la pro; clienta registrada o en registro → bot de la clienta; número nuevo → menú de bienvenida, donde «2 Solicitar un servicio» entra al registro de clienta y fija ese teléfono como clienta. Con dos números distintos vuelve el enrutamiento por número. `WHATSAPP_NUMBER_CLIENTES` es entonces el único número.
+**Un solo número (modo de arranque, 0026).** Si `WHATSAPP_PHONE_ID_CLIENTES` no está o es igual a `WHATSAPP_PHONE_ID_PROS`, las dos audiencias comparten el número y el webhook enruta por quién escribe (`lib/roles.ts`): un número nuevo recibe la pregunta «¿Qué eres?» con los botones **Soy profesional** / **Quiero un servicio** (también vale 1 / 2 o la palabra); la respuesta se guarda en `wa_roles` y desde ahí cada mensaje va al bot de la pro o al de la clienta. Un número ya registrado en un solo lado se enruta solo. Quien es las dos cosas cambia de chat con *modo cliente* / *modo profesional* (la pro lo ve en *ayuda*); los botones de una oferta van siempre al lado pro. Con dos números distintos vuelve el enrutamiento por número y `wa_roles` se ignora. `WHATSAPP_NUMBER_CLIENTES` es entonces el único número.
 
 `WHATSAPP_APP_SECRET` es nuevo: sin él, el webhook acepta cualquier POST y lo avisa en el log. Se saca de Meta for Developers → App → Configuración básica → App secret.
 

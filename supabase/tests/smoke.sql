@@ -1,4 +1,4 @@
--- Smoke test for the booking model (0020–0025): three fictitious verified pros, availability blocks, bookable starts,
+-- Smoke test for the booking model (0020–0026): three fictitious verified pros, availability blocks, bookable starts,
 -- catalog order, dispatch (offers, sí/no, races, client cancellation), overlap protection, relay and closing, demand without
 -- offer, WhatsApp identities, known client, pro progress and reminders. Runs inside a transaction and rolls back, so the catalog fingerprint printed by
 -- run_local.sh is unaffected.
@@ -471,5 +471,17 @@ begin
   assert exists (select 1 from catalog_services() where slug = 'manicure' and category_slug = 'unas'), 'services with category';
 end $$;
 
-select 'smoke 0020/0021/0022/0023/0024/0025: all assertions passed' as result;
+-- shared number: remembered role per phone (0026) ------------------------------------------------------
+do $$ begin
+  insert into wa_roles (wa_id, role) values ('18090009999', 'cliente');
+  insert into wa_roles (wa_id, role) values ('18090009999', 'pro') on conflict (wa_id) do update set role = excluded.role, updated_at = now();
+  assert (select role from wa_roles where wa_id = '18090009999') = 'pro', 'role upsert switches the side';
+  begin
+    insert into wa_roles (wa_id, role) values ('18090009998', 'equipo');
+    raise exception 'unexpected';
+  exception when check_violation then null;
+  end;
+end $$;
+
+select 'smoke 0020/0021/0022/0023/0024/0025/0026: all assertions passed' as result;
 rollback;
