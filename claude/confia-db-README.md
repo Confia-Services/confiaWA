@@ -1,6 +1,6 @@
 # Confía · base de datos v0
 
-Schema Supabase del data map v2.1 (`claude/confia-data-map-v2.md`) más la especificación del cliente (`claude/confia-cliente-spec-v1.md`, 0020). 31 tablas, 8 vistas. **Aplicado en `confia-prod` el 26 oct 2026 (0001–0018 + seed).** Los archivos 0001–0010 se perdieron y en prod solo quedaron registradas 0011–0018; el 13 nov 2026 se regeneró `0000_baseline.sql` desde el catálogo de prod, de modo que `0000 + 0011–0018 + seed` reconstruye la base completa (verificado con `supabase/tests/run_local.sh`: huella de catálogo idéntica a prod).
+Schema Supabase del data map v2.1 (`claude/confia-data-map-v2.md`) más la especificación del cliente (`claude/confia-cliente-spec-v1.md`, 0020–0021). 31 tablas, 8 vistas. **Aplicado en `confia-prod` el 26 oct 2026 (0001–0018 + seed).** Los archivos 0001–0010 se perdieron y en prod solo quedaron registradas 0011–0018; el 13 nov 2026 se regeneró `0000_baseline.sql` desde el catálogo de prod, de modo que `0000 + 0011–0018 + seed` reconstruye la base completa (verificado con `supabase/tests/run_local.sh`: huella de catálogo idéntica a prod).
 
 ## Estructura
 
@@ -21,12 +21,15 @@ supabase/
     0019_pro_categories_rate_specialty.sql  precio y especialidad por categoría que captura el bot de registro (provisional, §6b)
     0020_exact_time_catalog.sql hora exacta (requests.requested_at) · bloques de disponibilidad · sin cola ni veto · slug y nombre público de la pro ·
                                 consentimiento del cliente · cuenta de la pro para propinas · zonas con ciudad · available_starts / catalog_pros (21 dic 2026)
+    0021_client_bot.sql         lo que usa el bot del cliente: requests.zone_id · demanda sin oferta (sin dirección ni hora) · notify_when_open ·
+                                identidad WhatsApp sin "+" · offer_pros / bookable_days / menu_categories · consent_version y terms_url (22 dic 2026)
   seed.sql                      zonas, categorías, servicios definitivos (26 oct), settings
   tests/
     run_local.sh                reconstruye todo en un Postgres local (0000 → 0011–0018 → seed) y imprime la huella del catálogo
     _supabase_stub.sql          roles, auth.uid(), storage.buckets… lo mínimo de la plataforma para correr sin Supabase
     schema_catalog.sql          snapshot del catálogo como texto; corre igual en prod y en local para compararlos
-    smoke.sql                   tres pros ficticias verificadas: rejilla de horas, catálogo, despacho, solape, cancelación, relay (0020). Se revierte al final.
+    smoke.sql                   tres pros ficticias verificadas: rejilla de horas, catálogo, despacho, solape, cancelación, relay, demanda sin oferta,
+                                identidades (0020/0021). Se revierte al final.
                                 (el smoke original onboarding → cierre → disputa se perdió con 0001–0010; pendiente de rehacer)
 ```
 
@@ -85,6 +88,9 @@ Los scripts (Supabase Edge Functions, `functions/`) son pegamento entre el webho
 - `available_starts(zone_id, service_id, date[, pro_id])` → horas pedibles con nº de pros libres; alimenta la rejilla del bot y el catálogo.
 - `catalog_enabled(zone_id, service_id)` → si hay ≥ `catalog_min_pros` para ofrecer "Ver profesionales".
 - `catalog_pros(zone_id, service_id, date)` → tarjetas del catálogo ordenadas (disponibles primero, nuevas intercaladas 1 de 3, rating, respuesta). Sin foto de rostro.
+- `menu_categories()` → categorías que ve la clienta: activas, sin legal_hold y con alguna pro verificada en una zona activa.
+- `offer_pros(zone_id, service_id)` → cuántas pros verificadas ofrecen el servicio en la zona; 0 = la solicitud se guarda como `sin_oferta` (demanda medida).
+- `bookable_days(zone_id, service_id, desde, días, pro_id?)` → qué días próximos tienen alguna hora libre, en una sola llamada.
 - `dispatch_candidates(request_id)` → lista ordenada (preferida primero, misma rotación de nuevas); el script inserta una `dispatch_offer` por turno.
 - `answer_offer(offer_id, texto)` → parsea sí/no/variantes de la pro; devuelve `si` · `no` · `invalida`.
 - `pro_card` (vista) → lo que va en la tarjeta al cliente: foto, sello, rating, 3 fotos.

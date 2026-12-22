@@ -31,4 +31,8 @@ export const env = {
   whatsappVerifyToken: () => read(['WHATSAPP_VERIFY_TOKEN', 'WEBHOOK_VERIFY_TOKEN'], true),
   // Meta app secret, used to verify X-Hub-Signature-256 on incoming webhooks.
   whatsappAppSecret: () => read(['WHATSAPP_APP_SECRET'], false),
+  // Public base URL of the catalog pages (/pros, /pro/{slug}). Unset → the bot never offers "Ver profesionales".
+  catalogBaseUrl: () => read(['CATALOG_BASE_URL'], false),
+  // WhatsApp number (digits, no +) that receives an internal alert for each new request while dispatch is manual.
+  teamAlertPhone: () => read(['TEAM_ALERT_PHONE'], false),
 }

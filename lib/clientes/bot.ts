@@ -1,0 +1,806 @@
+// Client bot: registration and order (spec claude/confia-cliente-spec-v1.md §2.1–2.8, hito 3).
+//
+// The flow is "ask for what is missing": `next()` looks at the session context and asks the first question that
+// has no answer yet (service → zone → address → path → day/hour → notes → summary). Editing a field only clears it
+// and calls next() again. Dispatch (§2.9) is not here: a request is written with status 'abierta' and the team
+// confirms by hand until hito 4.
+//
+// All I/O goes through `BotDeps` so the whole conversation can be exercised in tests without WhatsApp or Supabase.
+
+import type { Button, ListSection, Incoming } from '../whatsapp'
+import type { ClientDb, Service, SessionContext, Zone } from './db'
+import { addDays, capitalize, dateInTz, formatDayLong, formatDayShort, formatHour, formatPrice, formatWhen, normalize, publicName } from './format'
+
+// ---------------------------------------------------------------------------
+// Dependencies
+// ---------------------------------------------------------------------------
+
+export interface Outbox {
+  text(to: string, body: string): Promise<void>
+  buttons(to: string, body: string, buttons: Button[]): Promise<void>
+  list(to: string, body: string, buttonLabel: string, sections: ListSection[]): Promise<void>
+}
+
+export interface BotDeps {
+  db: ClientDb
+  wa: Outbox
+  now(): Date
+  /** Base URL of the catalog pages. Without it "Ver profesionales" is never offered (hito 6). */
+  catalogBaseUrl?: string
+  /** Internal alert for each new request while dispatch is manual. */
+  alertTeam?(text: string): Promise<void>
+}
+
+// ---------------------------------------------------------------------------
+// States and context
+// ---------------------------------------------------------------------------
+
+export const S = {
+  nombre: 'cliente.nombre',
+  consentimiento: 'cliente.consentimiento',
+  categoria: 'pedido.categoria',
+  servicio: 'pedido.servicio',
+  sector: 'pedido.sector',
+  sinOferta: 'pedido.sin_oferta',
+  direccion: 'pedido.direccion',
+  camino: 'pedido.camino',
+  dia: 'pedido.dia',
+  diaOtra: 'pedido.dia_otra',
+  hora: 'pedido.hora',
+  notas: 'pedido.notas',
+  resumen: 'pedido.resumen',
+  cambiar: 'pedido.cambiar',
+  despacho: 'despacho',
+  despachoCancelar: 'despacho.cancelar',
+  idle: 'idle',
+} as const
+
+type MenuItem = { id: string; title: string }
+
+/** What lives in bot_sessions.context for a client. Optional = not answered yet. */
+export type Ctx = {
+  client_id?: string
+  first_name?: string
+  source_ref?: string
+  category_id?: string
+  category_name?: string
+  service_id?: string
+  service_name?: string
+  service_price?: number | null
+  service_duration?: number
+  service_advance?: boolean
+  zone_id?: string
+  zone_name?: string
+  zone_slug?: string
+  address_id?: string
+  address_line?: string
+  preferred_pro_id?: string
+  preferred_pro_name?: string
+  preferred_pro_slug?: string
+  path?: 'auto' | 'catalog'
+  catalog_shown?: boolean
+  date?: string
+  hour_page?: number
+  requested_at?: string
+  /** undefined = not asked; null = skipped. */
+  notes?: string | null
+  request_id?: string
+  menu?: MenuItem[]
+}
+
+const MAX_HOUR_ROWS = 9 // + "Más horas"
+const DAYS_AHEAD = 7
+
+/** Everything that belongs to one order; the client identity and the open request id stay. */
+const CLEAR_ORDER: Partial<Ctx> = {
+  source_ref: undefined,
+  category_id: undefined, category_name: undefined,
+  service_id: undefined, service_name: undefined, service_price: undefined, service_duration: undefined, service_advance: undefined,
+  zone_id: undefined, zone_name: undefined, zone_slug: undefined,
+  address_id: undefined, address_line: undefined,
+  preferred_pro_id: undefined, preferred_pro_name: undefined, preferred_pro_slug: undefined,
+  path: undefined, catalog_shown: undefined,
+  date: undefined, hour_page: undefined, requested_at: undefined,
+  notes: undefined,
+  menu: [],
+}
+
+// ---------------------------------------------------------------------------
+// Copy (tú, Confía speaks as a company, intermediation language — CLAUDE.md §5b, §7)
+// ---------------------------------------------------------------------------
+
+const MSG = {
+  welcome: '¡Hola! Soy Confía. Te ponemos en contacto con profesionales de belleza verificadas que van a tu casa. ¿Cómo te llamas?',
+  nameFallback: 'Dime tu nombre, por favor (solo el nombre está bien).',
+  consent: (name: string, termsUrl: string) =>
+    `Mucho gusto, ${name}. Guardamos tu nombre, teléfono y dirección para coordinar tus citas, y tu conversación con la profesional pasa por Confía para seguridad de las dos partes.` +
+    (termsUrl ? `\nTérminos: ${termsUrl}` : ''),
+  consentInfo:
+    'Usamos tus datos solo para coordinar tus citas: la profesional recibe tu nombre y tu dirección cuando confirma, nunca tu teléfono. Los mensajes pasan por Confía y se conservan un tiempo limitado por seguridad de las dos partes. Puedes pedir que borremos tus datos cuando quieras.',
+  consentRequired: 'Para seguir necesitamos que aceptes. Si prefieres, escríbenos cuando quieras.',
+  consentThanks: '¡Listo!',
+  greetingKnown: (name: string) => `¡Hola de nuevo, ${name}! ¿Qué necesitas?`,
+  askCategory: '¿Qué servicio necesitas?',
+  noCategories: 'Todavía no tenemos profesionales disponibles. Te avisamos en cuanto abramos.',
+  askService: (category: string) => `${category}: ¿cuál?`,
+  askZone: '¿En qué sector?',
+  noZones: 'Todavía no tenemos zonas abiertas. Te avisamos en cuanto abramos.',
+  proOtherZone: (pro: string, zone: string) => `${pro} atiende en ${zone}. Te asigno otra profesional disponible en tu sector.`,
+  proNoService: (pro: string, service: string) => `${pro} no ofrece ${service}. Te asigno otra profesional disponible.`,
+  noOffer: (category: string, zone: string) =>
+    `Todavía no tenemos profesionales de ${category} en ${zone}. Te avisamos cuando las haya. ¿Quieres que te escribamos?`,
+  noOfferNotify: 'Anotado. Te escribimos en cuanto abramos en tu sector.',
+  askAddress: 'Dirección exacta: calle, edificio y apartamento. Si hay algo que la profesional deba saber para llegar (torre, portero), inclúyelo.',
+  askAddressKnown: '¿A qué dirección?',
+  addressFallback: 'Escribe la dirección completa, por favor: calle, edificio y apartamento.',
+  askPath: (service: string, price: string) => `${service}, ${price}. ¿Cómo prefieres?`,
+  catalogLink: (category: string, zone: string, url: string) =>
+    `Aquí están las profesionales de ${category} en ${zone}: ${url}\nElige una y vuelves aquí con un toque. Si prefieres, te asigno la primera disponible.`,
+  askDay: '¿Qué día?',
+  askDayOther: 'Elige el día:',
+  askHour: (day: string) => `¿A qué hora ${day}?`,
+  noHours: (day: string, zone: string, days: string[]) =>
+    days.length
+      ? `${capitalize(day)} no hay disponibilidad en ${zone}. Los días con horas libres son: ${days.join(' · ')}.`
+      : `${capitalize(day)} no hay disponibilidad en ${zone}, y en los próximos días tampoco. Nuestro equipo te escribe para ayudarte.`,
+  askNotes: '¿Algo que la profesional deba saber? (ej. "es para una boda", "tengo las uñas muy cortas")',
+  summary: (c: Ctx, when: string) => {
+    const lines = [
+      'Resumen de tu pedido:',
+      `${c.service_name} · ${when} · ${c.zone_name} · ${formatPrice(c.service_price)}`,
+      'Precio final, desplazamiento incluido. Pagas directo a la profesional al terminar.',
+    ]
+    if (c.preferred_pro_name) lines.push(`Con ${c.preferred_pro_name}.`)
+    if (c.notes) lines.push(`Notas: ${c.notes}`)
+    return lines.join('\n')
+  },
+  placed: 'Pedido. Buscamos tu profesional y te avisamos en unos minutos.',
+  askChange: '¿Qué quieres cambiar?',
+  inDispatch: (service: string, when: string | null) =>
+    `Tu pedido de ${service}${when ? ` para ${when}` : ''} está en proceso. Te avisamos en cuanto confirme una profesional. Si quieres cancelarlo, escribe *cancelar*.`,
+  confirmCancel: (service: string, when: string | null) => `¿Seguro que quieres cancelar tu pedido de ${service}${when ? ` para ${when}` : ''}?`,
+  cancelled: 'Pedido cancelado. Cuando quieras, pides otro.',
+  keep: 'Perfecto, seguimos buscando tu profesional.',
+  abandoned: 'Listo, lo dejamos aquí. Cuando quieras pedir, escríbeme.',
+  chooseFromMenu: 'Elige una opción de la lista, por favor.',
+  chooseButton: 'Toca uno de los botones, por favor.',
+}
+
+const BTN = {
+  accept: { id: 'consent:ok', title: 'Acepto' },
+  moreInfo: { id: 'consent:info', title: 'Más información' },
+  notifyYes: { id: 'notify:yes', title: 'Sí, avísenme' },
+  notifyOther: { id: 'notify:other', title: 'Ver otro servicio' },
+  pathAuto: { id: 'path:auto', title: 'Primera disponible' },
+  pathCatalog: { id: 'path:catalog', title: 'Ver profesionales' },
+  today: { id: 'day:today', title: 'Hoy' },
+  tomorrow: { id: 'day:tomorrow', title: 'Mañana' },
+  otherDay: { id: 'day:other', title: 'Otra fecha' },
+  retryDay: { id: 'day:retry', title: 'Elegir otro día' },
+  skipNotes: { id: 'notes:skip', title: 'Omitir' },
+  order: { id: 'order:go', title: 'Pedir' },
+  change: { id: 'order:edit', title: 'Cambiar algo' },
+  editService: { id: 'edit:service', title: 'Servicio' },
+  editWhen: { id: 'edit:when', title: 'Día y hora' },
+  editAddress: { id: 'edit:address', title: 'Dirección' },
+  cancelYes: { id: 'cancel:yes', title: 'Sí, cancelar' },
+  cancelNo: { id: 'cancel:no', title: 'No' },
+  newAddress: { id: 'addr:new', title: 'Otra dirección' },
+}
+
+// ---------------------------------------------------------------------------
+// Entry points recognised in any message (deep links from the catalog, origin tags)
+// ---------------------------------------------------------------------------
+
+const DEEP_LINK = /^\s*quiero pedir\s+(.+?)\s+con\s+([a-z0-9][a-z0-9-]*)\s*[.!]*\s*$/i
+const REF_TAG = /^\s*ref:([\w-]+)\s*$/i
+
+export type EntryHint = { kind: 'pro'; serviceText: string; slug: string } | { kind: 'ref'; ref: string }
+
+export function parseEntryHint(text: string): EntryHint | null {
+  const link = DEEP_LINK.exec(text)
+  if (link) return { kind: 'pro', serviceText: link[1].trim(), slug: link[2].toLowerCase() }
+  const ref = REF_TAG.exec(text)
+  if (ref) return { kind: 'ref', ref: ref[1] }
+  return null
+}
+
+// ---------------------------------------------------------------------------
+// Conversation helper
+// ---------------------------------------------------------------------------
+
+class Flow {
+  ctx: Ctx
+  state: string
+  today: string
+
+  constructor(readonly m: Incoming, readonly deps: BotDeps, state: string, ctx: Ctx) {
+    this.state = state
+    this.ctx = ctx
+    this.today = dateInTz(deps.now())
+  }
+
+  get wa() { return this.m.from }
+  get db() { return this.deps.db }
+
+  async say(body: string) { await this.deps.wa.text(this.wa, body) }
+
+  async buttons(state: string, body: string, buttons: Button[], patch: Partial<Ctx> = {}) {
+    await this.set(state, { ...patch, menu: buttons.map((b) => ({ id: b.id, title: b.title })) })
+    await this.deps.wa.buttons(this.wa, body, buttons)
+  }
+
+  async list(state: string, body: string, label: string, sections: ListSection[], patch: Partial<Ctx> = {}) {
+    const menu = sections.flatMap((s) => s.rows.map((r) => ({ id: r.id, title: r.title })))
+    await this.set(state, { ...patch, menu })
+    await this.deps.wa.list(this.wa, body, label, sections)
+  }
+
+  /** Persists state + context. Keys set to undefined are removed from the context. */
+  async set(state: string, patch: Partial<Ctx> = {}) {
+    const next: Record<string, unknown> = { ...this.ctx }
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) delete next[k]
+      else next[k] = v
+    }
+    this.ctx = next as Ctx
+    this.state = state
+    await this.db.saveSession(this.wa, state, this.ctx as SessionContext, this.ctx.client_id ?? null)
+  }
+
+  /** The id the user chose: a tapped button/row, the number of a menu entry, or a typed title. */
+  choice(): string | null {
+    if (this.m.replyId) return this.m.replyId
+    const menu = this.ctx.menu ?? []
+    const t = this.m.text
+    if (/^\d{1,2}$/.test(t)) return menu[parseInt(t, 10) - 1]?.id ?? null
+    const n = normalize(t)
+    return menu.find((o) => normalize(o.title) === n)?.id ?? null
+  }
+
+  setting(key: string, fallback: string): Promise<string> {
+    return this.db.settings().then((s) => {
+      const v = s[key]
+      return typeof v === 'string' && v !== '' ? v : typeof v === 'number' ? String(v) : fallback
+    })
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Questions
+// ---------------------------------------------------------------------------
+
+async function askCategory(f: Flow) {
+  const cats = await f.db.menuCategories()
+  if (cats.length === 0) {
+    await f.set(S.idle, {})
+    await f.say(MSG.noCategories)
+    return
+  }
+  await f.list(S.categoria, MSG.askCategory, 'Ver servicios', [{ rows: cats.map((c) => ({ id: `cat:${c.id}`, title: c.name })) }])
+}
+
+function serviceFields(s: Service): Partial<Ctx> {
+  return {
+    category_id: s.categoryId,
+    category_name: s.categoryName,
+    service_id: s.id,
+    service_name: s.name,
+    service_price: s.price,
+    service_duration: s.durationMin,
+    service_advance: s.requiresAdvance,
+  }
+}
+
+async function askService(f: Flow) {
+  const services = await f.db.servicesOf(f.ctx.category_id!)
+  if (services.length === 0) {
+    await askCategory(f)
+    return
+  }
+  if (services.length === 1) {
+    await f.set(f.state, serviceFields(services[0]))
+    await next(f)
+    return
+  }
+  await f.list(S.servicio, MSG.askService(f.ctx.category_name ?? ''), 'Ver opciones', [
+    { rows: services.map((s) => ({ id: `svc:${s.id}`, title: s.name, description: `${formatPrice(s.price)} · ${s.durationMin} min` })) },
+  ])
+}
+
+async function askZone(f: Flow) {
+  const zones = await f.db.zones()
+  if (zones.length === 0) {
+    await f.set(S.idle, {})
+    await f.say(MSG.noZones)
+    return
+  }
+  const cities = [...new Set(zones.map((z) => z.city))]
+  const sections: ListSection[] = cities.map((city) => ({
+    ...(cities.length > 1 ? { title: city } : {}),
+    rows: zones.filter((z) => z.city === city).map((z) => ({ id: `zone:${z.id}`, title: z.name })),
+  }))
+  await f.list(S.sector, MSG.askZone, 'Ver sectores', sections)
+}
+
+async function askAddress(f: Flow) {
+  const saved = (await f.db.addresses(f.ctx.client_id!)).filter((a) => a.zoneId === f.ctx.zone_id)
+  if (saved.length === 0) {
+    await f.set(S.direccion, { menu: [] })
+    await f.say(MSG.askAddress)
+    return
+  }
+  const rows = saved.slice(0, 9).map((a) => ({ id: `addr:${a.id}`, title: a.label, description: a.line }))
+  rows.push({ id: BTN.newAddress.id, title: BTN.newAddress.title, description: '' })
+  await f.list(S.direccion, MSG.askAddressKnown, 'Ver direcciones', [{ rows }])
+}
+
+async function askPath(f: Flow) {
+  const url = f.deps.catalogBaseUrl
+  const enabled = !!url && (await f.db.catalogEnabled(f.ctx.zone_id!, f.ctx.service_id!))
+  if (!enabled) {
+    await f.set(f.state, { path: 'auto' })
+    await next(f)
+    return
+  }
+  await f.buttons(S.camino, MSG.askPath(f.ctx.service_name ?? '', formatPrice(f.ctx.service_price)), [BTN.pathAuto, BTN.pathCatalog])
+}
+
+function catalogUrl(f: Flow): string {
+  const base = (f.deps.catalogBaseUrl ?? '').replace(/\/$/, '')
+  const q = new URLSearchParams()
+  if (f.ctx.service_id) q.set('servicio', f.ctx.service_id)
+  if (f.ctx.zone_slug) q.set('zona', f.ctx.zone_slug)
+  return `${base}/pros?${q.toString()}`
+}
+
+async function askDay(f: Flow) {
+  const buttons: Button[] = f.ctx.service_advance ? [BTN.tomorrow, BTN.otherDay] : [BTN.today, BTN.tomorrow, BTN.otherDay]
+  await f.buttons(S.dia, MSG.askDay, buttons, { date: undefined, hour_page: undefined })
+}
+
+async function askOtherDay(f: Flow) {
+  const first = f.ctx.service_advance ? 1 : 0
+  const rows = []
+  for (let i = first; i < first + DAYS_AHEAD; i++) {
+    const d = addDays(f.today, i)
+    rows.push({ id: `day:${d}`, title: capitalize(formatDayShort(d, f.today)) })
+  }
+  await f.list(S.diaOtra, MSG.askDayOther, 'Ver días', [{ rows }])
+}
+
+async function askHour(f: Flow, date: string, page: number) {
+  const starts = await f.db.availableStarts(f.ctx.zone_id!, f.ctx.service_id!, date, f.ctx.preferred_pro_id ?? null)
+  if (starts.length === 0) {
+    const days = (await f.db.bookableDays(f.ctx.zone_id!, f.ctx.service_id!, f.today, DAYS_AHEAD, f.ctx.preferred_pro_id ?? null))
+      .filter((d) => d !== date && (!f.ctx.service_advance || d !== f.today))
+      .slice(0, 3)
+      .map((d) => formatDayLong(d, f.today))
+    await f.buttons(S.dia, MSG.noHours(formatDayLong(date, f.today), f.ctx.zone_name ?? '', days), [BTN.retryDay], { date: undefined })
+    return
+  }
+  const from = page * MAX_HOUR_ROWS
+  const slice = starts.slice(from, from + MAX_HOUR_ROWS)
+  const rows = slice.map((iso) => ({ id: `hour:${iso}`, title: formatHour(iso) }))
+  if (starts.length > from + MAX_HOUR_ROWS) rows.push({ id: 'hour:more', title: 'Más horas' })
+  await f.list(S.hora, MSG.askHour(formatDayLong(date, f.today)), 'Ver horas', [{ rows }], { date, hour_page: page })
+}
+
+async function askNotes(f: Flow) {
+  await f.buttons(S.notas, MSG.askNotes, [BTN.skipNotes])
+}
+
+async function showSummary(f: Flow) {
+  await f.buttons(S.resumen, MSG.summary(f.ctx, formatWhen(f.ctx.requested_at!, f.today)), [BTN.order, BTN.change])
+}
+
+/** Asks the first thing the order still lacks. */
+async function next(f: Flow) {
+  const c = f.ctx
+  if (!c.service_id) return c.category_id ? askService(f) : askCategory(f)
+  if (!c.zone_id) return askZone(f)
+  if (!c.address_id) return askAddress(f)
+  if (!c.path && !c.preferred_pro_id) return askPath(f)
+  if (!c.requested_at) return askDay(f)
+  if (c.notes === undefined) return askNotes(f)
+  return showSummary(f)
+}
+
+// ---------------------------------------------------------------------------
+// Deep link: "Quiero pedir {servicio} con {slug}" from the catalog page
+// ---------------------------------------------------------------------------
+
+async function applyEntryHint(f: Flow, hint: EntryHint): Promise<Partial<Ctx>> {
+  if (hint.kind === 'ref') return { source_ref: hint.ref }
+  const pro = await f.db.proBySlug(hint.slug)
+  if (!pro) return {}
+  const patch: Partial<Ctx> = {
+    source_ref: `pro:${pro.slug}`,
+    preferred_pro_id: pro.id,
+    preferred_pro_name: publicName(pro.displayName),
+    preferred_pro_slug: pro.slug,
+  }
+  const service = await f.db.findService(hint.serviceText)
+  if (service && (await f.db.proOffersService(pro.id, service.id))) Object.assign(patch, serviceFields(service))
+  return patch
+}
+
+/** Drops the preferred pro when the chosen zone or service no longer fits her. */
+async function reconcilePreferredPro(f: Flow): Promise<void> {
+  const c = f.ctx
+  if (!c.preferred_pro_id) return
+  const pro = await f.db.proBySlug(c.preferred_pro_slug ?? '')
+  const name = c.preferred_pro_name ?? 'La profesional'
+  const drop = { preferred_pro_id: undefined, preferred_pro_name: undefined, preferred_pro_slug: undefined }
+  if (!pro) {
+    await f.set(f.state, drop)
+    return
+  }
+  if (c.zone_id && pro.zoneId !== c.zone_id) {
+    await f.set(f.state, drop)
+    await f.say(MSG.proOtherZone(name, (await f.db.zones()).find((z) => z.id === pro.zoneId)?.name ?? 'otro sector'))
+    return
+  }
+  if (c.service_id && !(await f.db.proOffersService(pro.id, c.service_id))) {
+    await f.set(f.state, drop)
+    await f.say(MSG.proNoService(name, c.service_name ?? 'ese servicio'))
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers per state
+// ---------------------------------------------------------------------------
+
+async function sendConsent(f: Flow) {
+  const terms = await f.setting('terms_url', '')
+  await f.buttons(S.consentimiento, MSG.consent(f.ctx.first_name ?? '', terms), [BTN.accept, BTN.moreInfo])
+}
+
+async function onName(f: Flow) {
+  const name = f.m.text.replace(/\s+/g, ' ').trim()
+  if (name.length < 2 || name.length > 40 || /^\d+$/.test(name)) {
+    await f.say(MSG.nameFallback)
+    return
+  }
+  await f.set(S.consentimiento, { first_name: capitalize(name) })
+  await sendConsent(f)
+}
+
+async function onConsent(f: Flow) {
+  const id = f.choice() ?? (normalize(f.m.text) === 'acepto' ? BTN.accept.id : null)
+  if (id === BTN.accept.id) {
+    const version = await f.setting('consent_version', 'v1')
+    const client = await f.db.createClient(f.wa, f.ctx.first_name ?? 'Cliente', version)
+    await f.set(f.state, { client_id: client.id })
+    await f.say(MSG.consentThanks)
+    await next(f)
+    return
+  }
+  if (id === BTN.moreInfo.id) {
+    await f.say(MSG.consentInfo)
+    await sendConsent(f)
+    return
+  }
+  await f.say(MSG.consentRequired)
+  await sendConsent(f)
+}
+
+async function onCategory(f: Flow) {
+  const id = f.choice()
+  if (!id?.startsWith('cat:')) {
+    await f.say(MSG.chooseFromMenu)
+    return askCategory(f)
+  }
+  const cat = (f.ctx.menu ?? []).find((m) => m.id === id)
+  await f.set(f.state, { category_id: id.slice(4), category_name: cat?.title ?? '', menu: [] })
+  await askService(f)
+}
+
+async function onService(f: Flow) {
+  const id = f.choice()
+  const services = await f.db.servicesOf(f.ctx.category_id!)
+  const s = id?.startsWith('svc:') ? services.find((x) => x.id === id.slice(4)) : undefined
+  if (!s) {
+    await f.say(MSG.chooseFromMenu)
+    return askService(f)
+  }
+  await f.set(f.state, { ...serviceFields(s), menu: [] })
+  await reconcilePreferredPro(f)
+  await next(f)
+}
+
+async function onZone(f: Flow) {
+  const id = f.choice()
+  const zones = await f.db.zones()
+  const z: Zone | undefined = id?.startsWith('zone:') ? zones.find((x) => x.id === id.slice(5)) : undefined
+  if (!z) {
+    await f.say(MSG.chooseFromMenu)
+    return askZone(f)
+  }
+  await f.set(f.state, { zone_id: z.id, zone_name: z.name, zone_slug: z.slug, menu: [] })
+  await reconcilePreferredPro(f)
+  if ((await f.db.offerPros(z.id, f.ctx.service_id!)) === 0) {
+    await f.buttons(S.sinOferta, MSG.noOffer(f.ctx.category_name ?? 'ese servicio', z.name), [BTN.notifyYes, BTN.notifyOther])
+    return
+  }
+  await next(f)
+}
+
+async function onNoOffer(f: Flow) {
+  const id = f.choice()
+  if (id !== BTN.notifyYes.id && id !== BTN.notifyOther.id) {
+    await f.say(MSG.chooseButton)
+    return
+  }
+  await f.db.createRequest({
+    clientId: f.ctx.client_id!,
+    serviceId: f.ctx.service_id!,
+    zoneId: f.ctx.zone_id!,
+    addressId: null,
+    requestedAt: null,
+    notes: null,
+    status: 'sin_oferta',
+    preferredProId: null,
+    sourceRef: f.ctx.source_ref ?? null,
+    notifyWhenOpen: id === BTN.notifyYes.id,
+  })
+  if (id === BTN.notifyYes.id) {
+    await f.set(S.idle, { menu: [] })
+    await f.say(MSG.noOfferNotify)
+    return
+  }
+  await f.set(f.state, { ...CLEAR_ORDER, source_ref: f.ctx.source_ref })
+  await askCategory(f)
+}
+
+async function onAddress(f: Flow) {
+  const id = f.choice()
+  if (id === BTN.newAddress.id) {
+    await f.set(f.state, { menu: [] })
+    await f.say(MSG.askAddress)
+    return
+  }
+  if (id?.startsWith('addr:')) {
+    const a = (await f.db.addresses(f.ctx.client_id!)).find((x) => x.id === id.slice(5))
+    if (a) {
+      await f.set(f.state, { address_id: a.id, address_line: a.line, menu: [] })
+      return next(f)
+    }
+  }
+  if ((f.ctx.menu ?? []).length > 0 && !f.m.replyId) {
+    // A list was offered and she typed something: a typed address is fine, a stray word is not.
+    if (f.m.text.length < 8) {
+      await f.say(MSG.chooseFromMenu)
+      return
+    }
+  }
+  const line = f.m.text.replace(/\s+/g, ' ').trim()
+  if (line.length < 8) {
+    await f.say(MSG.addressFallback)
+    return
+  }
+  const a = await f.db.createAddress(f.ctx.client_id!, f.ctx.zone_id!, line)
+  await f.set(f.state, { address_id: a.id, address_line: a.line, menu: [] })
+  await next(f)
+}
+
+async function onPath(f: Flow) {
+  const hint = parseEntryHint(f.m.text)
+  if (hint?.kind === 'pro') {
+    const patch = await applyEntryHint(f, hint)
+    if (patch.preferred_pro_id) {
+      await f.set(f.state, { ...patch, requested_at: undefined, date: undefined, menu: [] })
+      await reconcilePreferredPro(f)
+      return next(f)
+    }
+  }
+  const id = f.choice()
+  if (id === BTN.pathAuto.id) {
+    await f.set(f.state, { path: 'auto', menu: [] })
+    return next(f)
+  }
+  if (id === BTN.pathCatalog.id) {
+    await f.say(MSG.catalogLink(f.ctx.category_name ?? '', f.ctx.zone_name ?? '', catalogUrl(f)))
+    await f.buttons(S.camino, '¿Prefieres que te asigne la primera disponible?', [BTN.pathAuto], { catalog_shown: true })
+    return
+  }
+  await f.say(MSG.chooseButton)
+}
+
+async function onDay(f: Flow) {
+  const id = f.choice()
+  if (id === BTN.retryDay.id) return askDay(f)
+  if (id === BTN.otherDay.id) return askOtherDay(f)
+  if (id === BTN.today.id && !f.ctx.service_advance) return askHour(f, f.today, 0)
+  if (id === BTN.tomorrow.id) return askHour(f, addDays(f.today, 1), 0)
+  if (id?.startsWith('day:') && /^\d{4}-\d{2}-\d{2}$/.test(id.slice(4))) return askHour(f, id.slice(4), 0)
+  await f.say(MSG.chooseButton)
+  await askDay(f)
+}
+
+async function onHour(f: Flow) {
+  const id = f.choice()
+  if (id === 'hour:more') return askHour(f, f.ctx.date!, (f.ctx.hour_page ?? 0) + 1)
+  if (id?.startsWith('hour:')) {
+    const iso = id.slice(5)
+    // Re-check: availability can change between the list and the tap.
+    const still = await f.db.availableStarts(f.ctx.zone_id!, f.ctx.service_id!, f.ctx.date!, f.ctx.preferred_pro_id ?? null)
+    if (!still.includes(iso)) return askHour(f, f.ctx.date!, 0)
+    await f.set(f.state, { requested_at: iso, menu: [] })
+    return next(f)
+  }
+  await f.say(MSG.chooseFromMenu)
+  await askHour(f, f.ctx.date!, f.ctx.hour_page ?? 0)
+}
+
+async function onNotes(f: Flow) {
+  const id = f.choice()
+  const skip = id === BTN.skipNotes.id || normalize(f.m.text) === 'omitir' || normalize(f.m.text) === 'no'
+  const notes = skip ? null : f.m.text.trim().slice(0, 300)
+  if (!skip && notes!.length === 0) {
+    await f.say(MSG.chooseButton)
+    return
+  }
+  await f.set(f.state, { notes, menu: [] })
+  await next(f)
+}
+
+async function placeOrder(f: Flow) {
+  const c = f.ctx
+  const id = await f.db.createRequest({
+    clientId: c.client_id!,
+    serviceId: c.service_id!,
+    zoneId: c.zone_id!,
+    addressId: c.address_id!,
+    requestedAt: c.requested_at!,
+    notes: c.notes ?? null,
+    status: 'abierta',
+    preferredProId: c.preferred_pro_id ?? null,
+    sourceRef: c.source_ref ?? null,
+    notifyWhenOpen: false,
+  })
+  await f.set(S.despacho, { ...CLEAR_ORDER, request_id: id })
+  await f.say(MSG.placed)
+  if (f.deps.alertTeam) {
+    const when = formatWhen(c.requested_at!, f.today)
+    const who = c.preferred_pro_name ? ` · con ${c.preferred_pro_name}` : ''
+    await f.deps.alertTeam(
+      `Nuevo pedido: ${c.service_name} · ${when} · ${c.zone_name}${who}\n${c.first_name} · ${c.address_line}${c.notes ? `\nNotas: ${c.notes}` : ''}\nrequest ${id}`,
+    )
+  }
+}
+
+async function onSummary(f: Flow) {
+  const id = f.choice()
+  if (id === BTN.order.id) return placeOrder(f)
+  if (id === BTN.change.id) return f.buttons(S.cambiar, MSG.askChange, [BTN.editService, BTN.editWhen, BTN.editAddress])
+  await f.say(MSG.chooseButton)
+  await showSummary(f)
+}
+
+async function onChange(f: Flow) {
+  const id = f.choice()
+  const clearWhen = { date: undefined, hour_page: undefined, requested_at: undefined }
+  if (id === BTN.editService.id) {
+    await f.set(f.state, { ...clearWhen, category_id: undefined, category_name: undefined, service_id: undefined, service_name: undefined, service_price: undefined, service_duration: undefined, service_advance: undefined, menu: [] })
+    return next(f)
+  }
+  if (id === BTN.editWhen.id) {
+    await f.set(f.state, { ...clearWhen, menu: [] })
+    return next(f)
+  }
+  if (id === BTN.editAddress.id) {
+    await f.set(f.state, { ...clearWhen, zone_id: undefined, zone_name: undefined, zone_slug: undefined, address_id: undefined, address_line: undefined, menu: [] })
+    return next(f)
+  }
+  await f.say(MSG.chooseButton)
+}
+
+async function describeOpen(f: Flow): Promise<{ service: string; when: string | null } | null> {
+  const open = await f.db.openRequest(f.ctx.client_id!)
+  if (!open) return null
+  return { service: open.serviceName, when: open.requestedAt ? formatWhen(open.requestedAt, f.today) : null }
+}
+
+async function onDispatch(f: Flow) {
+  const open = await describeOpen(f)
+  if (!open) {
+    // The request was resolved outside the bot (confirmed or cancelled by the team): start afresh.
+    await f.set(S.idle, { ...CLEAR_ORDER, request_id: undefined })
+    return startOrder(f)
+  }
+  if (normalize(f.m.text) === 'cancelar') {
+    await f.buttons(S.despachoCancelar, MSG.confirmCancel(open.service, open.when), [BTN.cancelYes, BTN.cancelNo])
+    return
+  }
+  await f.say(MSG.inDispatch(open.service, open.when))
+}
+
+async function onDispatchCancel(f: Flow) {
+  const id = f.choice()
+  if (id === BTN.cancelYes.id) {
+    const open = await f.db.openRequest(f.ctx.client_id!)
+    if (open) await f.db.cancelRequest(open.id)
+    await f.set(S.idle, { ...CLEAR_ORDER, request_id: undefined })
+    await f.say(MSG.cancelled)
+    return
+  }
+  await f.set(S.despacho, { menu: [] })
+  await f.say(MSG.keep)
+}
+
+/** A known client starts (or restarts) an order: greeting, then the first missing question. */
+async function startOrder(f: Flow) {
+  await f.say(MSG.greetingKnown(f.ctx.first_name ?? ''))
+  await next(f)
+}
+
+// ---------------------------------------------------------------------------
+// Entry
+// ---------------------------------------------------------------------------
+
+const ORDER_STATES = new Set<string>([S.categoria, S.servicio, S.sector, S.sinOferta, S.direccion, S.camino, S.dia, S.diaOtra, S.hora, S.notas, S.resumen, S.cambiar])
+
+export async function handleClientMessage(m: Incoming, deps: BotDeps): Promise<void> {
+  const session = await deps.db.getSession(m.from)
+  const fresh = !session || session.state === S.idle
+
+  if (fresh) {
+    const f = new Flow(m, deps, S.idle, {})
+    const client = await deps.db.findClientByWa(m.from)
+    const hint = parseEntryHint(m.text)
+    const prefill = hint ? await applyEntryHint(f, hint) : {}
+
+    if (!client) {
+      await f.set(S.nombre, prefill)
+      await f.say(MSG.welcome)
+      return
+    }
+
+    f.ctx = { ...prefill, client_id: client.id, first_name: client.firstName }
+    if (!client.consentAt) {
+      await f.set(S.consentimiento)
+      await sendConsent(f)
+      return
+    }
+
+    const open = await deps.db.openRequest(client.id)
+    if (open) {
+      await f.set(S.despacho, { request_id: open.id })
+      return onDispatch(f)
+    }
+    await f.set(S.idle)
+    return startOrder(f)
+  }
+
+  const f = new Flow(m, deps, session.state, session.context as Ctx)
+
+  if (ORDER_STATES.has(f.state) && normalize(m.text) === 'cancelar') {
+    await f.set(S.idle, CLEAR_ORDER)
+    await f.say(MSG.abandoned)
+    return
+  }
+
+  switch (f.state) {
+    case S.nombre: return onName(f)
+    case S.consentimiento: return onConsent(f)
+    case S.categoria: return onCategory(f)
+    case S.servicio: return onService(f)
+    case S.sector: return onZone(f)
+    case S.sinOferta: return onNoOffer(f)
+    case S.direccion: return onAddress(f)
+    case S.camino: return onPath(f)
+    case S.dia: return onDay(f)
+    case S.diaOtra: return onDay(f)
+    case S.hora: return onHour(f)
+    case S.notas: return onNotes(f)
+    case S.resumen: return onSummary(f)
+    case S.cambiar: return onChange(f)
+    case S.despacho: return onDispatch(f)
+    case S.despachoCancelar: return onDispatchCancel(f)
+    default:
+      // Unknown state (e.g. from a future hito rolled back): start over without losing the client.
+      await f.set(S.idle, {})
+      return handleClientMessage(m, deps)
+  }
+}

@@ -39,9 +39,10 @@ insert into public.services (id, category_id, slug, name, reference_price, durat
 insert into public.services (id, category_id, slug, name, reference_price, duration_min, requires_advance_booking, active) values ('7691d3d1-9310-4c6e-b52d-adb84bbf3a6e', '79455e90-d7e7-4d3b-b7ff-0ee8ed0b81dc', 'pedicure', 'Pedicure', '800.00', '60', 'f', 't') on conflict (id) do nothing;
 insert into public.services (id, category_id, slug, name, reference_price, duration_min, requires_advance_booking, active) values ('523a24aa-70fb-4271-86f7-1e13747a7f7b', '79455e90-d7e7-4d3b-b7ff-0ee8ed0b81dc', 'retiro', 'Retiro de gel / acrílico', '400.00', '30', 'f', 't') on conflict (id) do nothing;
 
--- settings (20) · 0020 replaced the franja/queue keys with exact-time and catalog keys
+-- settings (22) · 0020 replaced the franja/queue keys with exact-time and catalog keys · 0021 adds consent_version, terms_url
 insert into public.settings (key, value, note) values ('catalog_min_pros', '3'::jsonb, 'verified pros (zone + service) needed to offer "Ver profesionales"') on conflict (key) do nothing;
 insert into public.settings (key, value, note) values ('client_close_hours', '24'::jsonb, 'CLAUDE.md §5') on conflict (key) do nothing;
+insert into public.settings (key, value, note) values ('consent_version', '"2026-12-v1"'::jsonb, 'stored in clients.consent_version when the client accepts (text pending, spec §8)') on conflict (key) do nothing;
 insert into public.settings (key, value, note) values ('dispatch_alt_min', '20'::jsonb, 'offer alternative starts after N min') on conflict (key) do nothing;
 insert into public.settings (key, value, note) values ('dispatch_escalate_min', '30'::jsonb, 'hand to the team after N min') on conflict (key) do nothing;
 insert into public.settings (key, value, note) values ('dispatch_update_min', '10'::jsonb, '"seguimos buscando" after N min without acceptance') on conflict (key) do nothing;
@@ -60,3 +61,4 @@ insert into public.settings (key, value, note) values ('quality_window', '5'::js
 insert into public.settings (key, value, note) values ('rating_reminder_hours', '12'::jsonb, 'one reminder before the 24 h auto-close') on conflict (key) do nothing;
 insert into public.settings (key, value, note) values ('sameday_lead_min', '90'::jsonb, 'same-day: only starts at least N min from now') on conflict (key) do nothing;
 insert into public.settings (key, value, note) values ('slot_step_min', '30'::jsonb, 'grid step for bookable starts') on conflict (key) do nothing;
+insert into public.settings (key, value, note) values ('terms_url', '""'::jsonb, 'link shown with the consent message; empty = no link yet') on conflict (key) do nothing;

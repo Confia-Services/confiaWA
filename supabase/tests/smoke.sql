@@ -1,5 +1,5 @@
--- Smoke test for the booking model (0020): three fictitious verified pros, availability blocks, bookable starts,
--- catalog order, dispatch, overlap protection and relay routing. Runs inside a transaction and rolls back,
+-- Smoke test for the booking model (0020/0021): three fictitious verified pros, availability blocks, bookable starts,
+-- catalog order, dispatch, overlap protection, relay routing, demand without offer and WhatsApp identities. Runs inside a transaction and rolls back,
 -- so the catalog fingerprint printed by run_local.sh is unaffected.
 begin;
 
@@ -82,9 +82,18 @@ insert into clients (id, phone, first_name, consent_version, consent_at)
   values ('aaaaaaaa-0000-0000-0000-000000000001', '+18090000301', 'María', 'v1', now());
 insert into client_addresses (id, client_id, zone_id, line) values
   ('aaaaaaaa-0000-0000-0000-000000000011', 'aaaaaaaa-0000-0000-0000-000000000001', '21053102-d6ed-428c-a567-1f73eac07130', 'Calle 1 #2');
-insert into requests (id, client_id, service_id, address_id, requested_at, source_ref) values
+insert into requests (id, client_id, service_id, zone_id, address_id, requested_at, source_ref) values
   ('bbbbbbbb-0000-0000-0000-000000000001', 'aaaaaaaa-0000-0000-0000-000000000001', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688',
-   'aaaaaaaa-0000-0000-0000-000000000011', pg_temp.sd('10:00'), 'pro:ana-r');
+   '21053102-d6ed-428c-a567-1f73eac07130', 'aaaaaaaa-0000-0000-0000-000000000011', pg_temp.sd('10:00'), 'pro:ana-r');
+
+do $$ begin
+  assert (select external_id from client_identities where client_id = 'aaaaaaaa-0000-0000-0000-000000000001' and channel = 'whatsapp') = '18090000301', 'wa identity stored without +';
+  assert offer_pros('21053102-d6ed-428c-a567-1f73eac07130', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688') = 3, 'three verified pros offer manicure in Naco';
+  assert offer_pros('15051504-b1fb-4f7d-8717-997b4f4142d6', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688') = 0, 'nobody in Piantini';
+  assert (select array_agg(slug) from menu_categories()) = array['unas'], 'menu shows only categories with a verified pro';
+  assert (select count(*) from bookable_days('21053102-d6ed-428c-a567-1f73eac07130', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688', (select v from t where k = 'd1')::date, 7)) = 1, 'only tomorrow has blocks';
+  assert (select starts from bookable_days('21053102-d6ed-428c-a567-1f73eac07130', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688', (select v from t where k = 'd1')::date, 7)) = (select count(*) from available_starts('21053102-d6ed-428c-a567-1f73eac07130', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688', (select v from t where k = 'd1')::date)), 'bookable_days counts match available_starts';
+end $$;
 
 do $$ begin
   assert (select count(*) from dispatch_candidates('bbbbbbbb-0000-0000-0000-000000000001')) = 2, 'Ana and Bea are candidates, Carla is not';
@@ -117,17 +126,19 @@ begin
   assert (select status from requests where id = j.request_id) = 'asignada', 'request assigned';
   -- Bea is now busy 10:00–11:00: starts from 09:30 to 10:30 lose her
   assert (select free_pros from available_starts('21053102-d6ed-428c-a567-1f73eac07130', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688', (select v from t where k = 'd1')::date) where starts_at = pg_temp.sd('10:30')) = 1, 'Bea busy at 10:30';
-  assert (select job_id from resolve_job_for_message('whatsapp', 'pros', '+18090000102')) = j.id, 'pro message routes to her appointment';
-  assert (select blocked from resolve_job_for_message('whatsapp', 'pros', '+18090000103')) = 'fuera_de_job', 'pro without job is blocked';
+  assert (select job_id from resolve_job_for_message('whatsapp', 'pros', '18090000102')) = j.id, 'pro message (wa_id without +) routes to her appointment';
+  assert (select job_id from resolve_job_for_message('whatsapp', 'pros', '+18090000102')) = j.id, 'E.164 form routes too';
+  assert (select blocked from resolve_job_for_message('whatsapp', 'pros', '18090000103')) = 'fuera_de_job', 'pro without job is blocked';
+  assert (select job_id from resolve_job_for_message('whatsapp', 'clientes', '18090000301')) = j.id, 'client message routes to her appointment';
 end $$;
 
 -- a second job for Bea that overlaps must be refused by the exclusion constraint -------------------
 insert into clients (id, phone, first_name) values ('aaaaaaaa-0000-0000-0000-000000000002', '+18090000302', 'Laura');
 insert into client_addresses (id, client_id, zone_id, line) values
   ('aaaaaaaa-0000-0000-0000-000000000012', 'aaaaaaaa-0000-0000-0000-000000000002', '21053102-d6ed-428c-a567-1f73eac07130', 'Calle 3 #4');
-insert into requests (id, client_id, service_id, address_id, requested_at) values
+insert into requests (id, client_id, service_id, zone_id, address_id, requested_at) values
   ('bbbbbbbb-0000-0000-0000-000000000002', 'aaaaaaaa-0000-0000-0000-000000000002', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688',
-   'aaaaaaaa-0000-0000-0000-000000000012', pg_temp.sd('10:30'));
+   '21053102-d6ed-428c-a567-1f73eac07130', 'aaaaaaaa-0000-0000-0000-000000000012', pg_temp.sd('10:30'));
 do $$ begin
   assert (select array_agg(pro_id) from dispatch_candidates('bbbbbbbb-0000-0000-0000-000000000002')) = array['11111111-1111-1111-1111-111111111111'::uuid], 'only Ana is free at 10:30';
 end $$;
@@ -154,9 +165,20 @@ do $$ begin
   assert (select free_pros from available_starts('21053102-d6ed-428c-a567-1f73eac07130', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688', (select v from t where k = 'd1')::date) where starts_at = pg_temp.sd('10:00')) = 2, 'Bea free again';
 end $$;
 
+-- demand without offer: no address, no time, but zone + service (bot step 2.4) ----------------------------
+insert into requests (client_id, service_id, zone_id, status, notify_when_open, source_ref) values
+  ('aaaaaaaa-0000-0000-0000-000000000002', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688', '15051504-b1fb-4f7d-8717-997b4f4142d6', 'sin_oferta', true, 'ig');
+do $$ begin
+  assert (select count(*) from requests where status = 'sin_oferta' and notify_when_open) = 1, 'demand recorded';
+  begin
+    insert into requests (client_id, service_id, zone_id) values ('aaaaaaaa-0000-0000-0000-000000000002', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688', '15051504-b1fb-4f7d-8717-997b4f4142d6');
+    raise exception 'open request without address/time was accepted';
+  exception when check_violation then null; end;
+end $$;
+
 -- payout account for tips -------------------------------------------------------------------------------
 insert into pro_payout_accounts (pro_id, bank, account_type, account_number, holder_name)
   values ('22222222-2222-2222-2222-222222222222', 'Banreservas', 'ahorros', '0000000000', 'Beatriz Pérez');
 
-select 'smoke 0020: all assertions passed' as result;
+select 'smoke 0020/0021: all assertions passed' as result;
 rollback;

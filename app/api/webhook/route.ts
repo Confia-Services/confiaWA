@@ -1,5 +1,6 @@
 import { NextRequest } from 'next/server'
-import { sendMessage, verifySignature, lineForPhoneId, type Line } from '@/lib/whatsapp'
+import { sendMessage, verifySignature, lineForPhoneId, parseIncoming, isTextLike, type Line } from '@/lib/whatsapp'
+import { clientBot } from '@/lib/clientes'
 import {
   getConversation,
   createConversation,
@@ -80,8 +81,6 @@ const MSG = {
   ordersComingSoon: `La solicitud de servicios estará disponible próximamente.
 
 Si desea registrarse como profesional, escriba 1.`,
-
-  clientesLine: `Hola, gracias por escribir a Confía. La solicitud de servicios por este número estará disponible próximamente. Le avisaremos en cuanto esté lista.`,
 
   noCategories: `En este momento no estamos recibiendo registros nuevos. Le avisaremos cuando abramos inscripciones.`,
 
@@ -183,6 +182,8 @@ Si tiene alguna duda, comuníquese con nuestro equipo.`,
   registrationFailed: `No pudimos guardar su registro en este momento. Por favor responda 1 para intentarlo de nuevo en unos minutos.`,
 
   nonText: `Solo procesamos mensajes de texto. Por favor escriba su respuesta.`,
+
+  nonTextCliente: `Por ahora solo puedo leer texto. Escríbeme tu respuesta, por favor.`,
 
   error: `Hubo un problema procesando su mensaje. Por favor intente de nuevo.`,
 }
@@ -442,8 +443,6 @@ export async function GET(req: NextRequest) {
   return new Response('Forbidden', { status: 403 })
 }
 
-type WaMessage = { id: string; from: string; type: string; text?: { body: string } }
-
 export async function POST(req: NextRequest) {
   // Read the raw body first: the signature is computed over the exact bytes Meta sent.
   const raw = await req.text()
@@ -464,7 +463,7 @@ export async function POST(req: NextRequest) {
   // Delivery/read receipts arrive under value.statuses; nothing to do with them yet.
   if (!value?.messages?.length) return new Response('OK', { status: 200 })
 
-  const message = value.messages[0] as WaMessage
+  const message = parseIncoming(value.messages[0])
   const phone = message.from
   const line = lineForPhoneId(value?.metadata?.phone_number_id)
 
@@ -475,18 +474,20 @@ export async function POST(req: NextRequest) {
   }
 
   try {
+    if (!isTextLike(message)) {
+      // Media (audio, images, location) only means something inside a relay (hito 5).
+      await sendMessage(phone, line === 'clientes' ? MSG.nonTextCliente : MSG.nonText, line)
+      return new Response('OK', { status: 200 })
+    }
+
     if (line === 'clientes') {
-      // The client flow is specified in claude/confia-cliente-spec-v1.md and is not built yet.
-      await sendMessage(phone, MSG.clientesLine, line)
+      // Registration and order flow: lib/clientes (spec claude/confia-cliente-spec-v1.md §2).
+      if (message.text || message.replyId) await clientBot(message)
       return new Response('OK', { status: 200 })
     }
 
-    if (message.type !== 'text') {
-      await sendMessage(phone, MSG.nonText, line)
-      return new Response('OK', { status: 200 })
-    }
-
-    const text = (message.text?.body ?? '').trim()
+    // Pros line: numbered text menus. A tapped button arrives as its title, which the menus do not use yet.
+    const text = message.text
     if (!text) return new Response('OK', { status: 200 })
 
     const conv = await getConversation(line, phone)
