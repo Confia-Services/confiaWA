@@ -23,13 +23,15 @@ supabase/
                                 consentimiento del cliente · cuenta de la pro para propinas · zonas con ciudad · available_starts / catalog_pros (21 dic 2026)
     0021_client_bot.sql         lo que usa el bot del cliente: requests.zone_id · demanda sin oferta (sin dirección ni hora) · notify_when_open ·
                                 identidad WhatsApp sin "+" · offer_pros / bookable_days / menu_categories · consent_version y terms_url (22 dic 2026)
+    0022_dispatch.sql           despacho desde código: dispatch_pending / dispatch_next_offer / pro_offer_reply / job_card · ofertas por hora (slot_at) ·
+                                un job vivo por request · set/clear_availability · cancel_job_by_client · cron_dispatch_tick (pg_net + Vault) (22 dic 2026)
   seed.sql                      zonas, categorías, servicios definitivos (26 oct), settings
   tests/
     run_local.sh                reconstruye todo en un Postgres local (0000 → 0011–0018 → seed) y imprime la huella del catálogo
     _supabase_stub.sql          roles, auth.uid(), storage.buckets… lo mínimo de la plataforma para correr sin Supabase
     schema_catalog.sql          snapshot del catálogo como texto; corre igual en prod y en local para compararlos
-    smoke.sql                   tres pros ficticias verificadas: rejilla de horas, catálogo, despacho, solape, cancelación, relay, demanda sin oferta,
-                                identidades (0020/0021). Se revierte al final.
+    smoke.sql                   tres pros ficticias verificadas: rejilla de horas, catálogo, despacho (ofertas, sí/no, carrera, re-hora, disponibilidad,
+                                cancelación de la clienta), solape, relay, demanda sin oferta, identidades (0020–0022). Se revierte al final.
                                 (el smoke original onboarding → cierre → disputa se perdió con 0001–0010; pendiente de rehacer)
 ```
 
@@ -91,8 +93,15 @@ Los scripts (Supabase Edge Functions, `functions/`) son pegamento entre el webho
 - `menu_categories()` → categorías que ve la clienta: activas, sin legal_hold y con alguna pro verificada en una zona activa.
 - `offer_pros(zone_id, service_id)` → cuántas pros verificadas ofrecen el servicio en la zona; 0 = la solicitud se guarda como `sin_oferta` (demanda medida).
 - `bookable_days(zone_id, service_id, desde, días, pro_id?)` → qué días próximos tienen alguna hora libre, en una sola llamada.
-- `dispatch_candidates(request_id)` → lista ordenada (preferida primero, misma rotación de nuevas); el script inserta una `dispatch_offer` por turno.
-- `answer_offer(offer_id, texto)` → parsea sí/no/variantes de la pro; devuelve `si` · `no` · `invalida`.
+- `dispatch_candidates(request_id)` → lista ordenada (preferida primero, misma rotación de nuevas) de pros verificadas, con bloque libre, sin solape, no preguntadas para esa hora y sin otra oferta pendiente.
+- `dispatch_pending([request_id])` → solicitudes abiertas con hora: todo lo que el despachador necesita (clienta, servicio, precio, zona, dirección, preferida, marcas de tiempo, ofertas enviadas, oferta pendiente).
+- `dispatch_next_offer(request_id)` → bloquea la solicitud, la pasa a `despachando` e inserta la siguiente oferta (o nada si está pausada, hay una pendiente o no quedan candidatas). Las ofertas llevan `slot_at`: al cambiar la hora se puede volver a preguntar a las mismas pros.
+- `pro_offer_reply(pro_id, texto)` → resuelve la oferta pendiente de la pro: `none` · `invalida` · `no` · `job` (crea el job) · `overlap` (carrera: ya se le ocupó) · `request_closed`.
+- `job_card(job_id | null, client_id)` → la tarjeta de confirmación: pro (nombre, foto, rating, trabajos), servicio, hora, dirección, clienta.
+- `set_availability(pro_id, desde, hasta[, fuente])` / `clear_availability(pro_id, día)` → bloques de la pro desde el chat, fusionando solapes.
+- `cancel_job_by_client(job_id)` → cancela por la clienta, marca si fue tardía (`late_cancel_hours`) y cierra la solicitud.
+- `cron_dispatch_tick()` → cada minuto (pg_cron) llama con pg_net a la URL guardada en Vault (`dispatch_tick_url`, `dispatch_secret`); sin secretos no hace nada.
+- `answer_offer(offer_id, texto)` → parsea sí/no/variantes de la pro; devuelve `si` · `no` · `invalida` (lo usa `pro_offer_reply`).
 - `pro_card` (vista) → lo que va en la tarjeta al cliente: foto, sello, rating, 3 fotos.
 - `answer_offer_client(offer_id, texto)` → `si` · `otra` · null (re-preguntar). Con `otra`, el script sigue el despacho y avisa a la pro "no se concretó".
 - `requests.preferred_pro_id` → pedir por nombre; `dispatch_candidates` la pone primera si cumple.

@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server'
 import { sendMessage, verifySignature, lineForPhoneId, parseIncoming, isTextLike, type Line } from '@/lib/whatsapp'
 import { clientBot } from '@/lib/clientes'
+import { proBot } from '@/lib/pros'
 import {
   getConversation,
   createConversation,
@@ -9,7 +10,6 @@ import {
   getActiveZones,
   recordEvent,
   markEventProcessed,
-  findProIdByPhone,
   cedulaTaken,
   insertPro,
   RegistrationError,
@@ -486,21 +486,16 @@ export async function POST(req: NextRequest) {
       return new Response('OK', { status: 200 })
     }
 
-    // Pros line: numbered text menus. A tapped button arrives as its title, which the menus do not use yet.
+    // Pros line. A registered pro (any status) gets the pro bot: offers (sí/no) and availability — lib/pros.
     const text = message.text
     if (!text) return new Response('OK', { status: 200 })
+    if (await proBot(message)) return new Response('OK', { status: 200 })
 
+    // Anyone else is registering: numbered text menus.
     const conv = await getConversation(line, phone)
-
     if (!conv) {
-      // A pro whose session was lost (or who writes from a registered number) must not re-register.
-      if (await findProIdByPhone(phone)) {
-        await createConversation(line, phone, 'DONE')
-        await sendMessage(phone, MSG.alreadyRegistered, line)
-      } else {
-        await createConversation(line, phone)
-        await sendMessage(phone, MSG.welcome, line)
-      }
+      await createConversation(line, phone)
+      await sendMessage(phone, MSG.welcome, line)
     } else {
       await routeStep({ line, phone, text, conv })
     }

@@ -104,6 +104,29 @@ export async function sendList(to: string, body: string, buttonLabel: string, se
   })
 }
 
+/**
+ * A template approved in Meta: the only way to start a conversation outside the 24 h window (spec §6).
+ * Body parameters go in order; quick-reply payloads come back as `button.payload` on the reply.
+ */
+export async function sendTemplate(
+  to: string, name: string, lang: string, bodyParams: string[], buttonPayloads: string[], line: Line,
+): Promise<void> {
+  const components: Record<string, unknown>[] = []
+  if (bodyParams.length) {
+    // Parameters cannot carry newlines, tabs or 4+ consecutive spaces.
+    components.push({ type: 'body', parameters: bodyParams.map((t) => ({ type: 'text', text: t.replace(/\s+/g, ' ').trim() })) })
+  }
+  buttonPayloads.forEach((payload, index) =>
+    components.push({ type: 'button', sub_type: 'quick_reply', index: String(index), parameters: [{ type: 'payload', payload }] }),
+  )
+  await post(line, to, { type: 'template', template: { name, language: { code: lang }, components } })
+}
+
+/** An image by public URL, with an optional caption (the pro's photo on the confirmation, spec §2.9). */
+export async function sendImage(to: string, url: string, caption: string | undefined, line: Line): Promise<void> {
+  await post(line, to, { type: 'image', image: { link: url, ...(caption ? { caption: clip(caption, BODY_MAX) } : {}) } })
+}
+
 // ---------------------------------------------------------------------------
 // Incoming messages
 // ---------------------------------------------------------------------------

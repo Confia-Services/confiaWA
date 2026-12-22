@@ -1,7 +1,10 @@
-// In-memory stand-ins for Supabase and WhatsApp so the client flow runs end to end in a unit test.
+// In-memory stand-ins for Supabase and WhatsApp so the client flow, the dispatcher and the pro bot run end to end
+// in a unit test. One FakeDb plays the three database interfaces so the pieces share state like they do in Supabase.
 
 import type { Button, ListSection, Incoming } from '../lib/whatsapp'
-import type { Address, Category, Client, ClientDb, NewRequest, OpenRequest, ProRef, Service, Session, SessionContext, Zone } from '../lib/clientes/db'
+import type { Address, Category, Client, ClientDb, JobCard, NewRequest, OpenRequest, ProRef, Service, Session, SessionContext, Zone } from '../lib/clientes/db'
+import type { DispatchDb, NewOffer, PendingRequest, ProReply } from '../lib/despacho/db'
+import type { Block, ProDb, ProInfo } from '../lib/pros/bot'
 import type { BotDeps, Outbox } from '../lib/clientes/bot'
 import { handleClientMessage } from '../lib/clientes/bot'
 
@@ -9,12 +12,18 @@ export type Sent =
   | { kind: 'text'; to: string; body: string }
   | { kind: 'buttons'; to: string; body: string; buttons: Button[] }
   | { kind: 'list'; to: string; body: string; label: string; sections: ListSection[] }
+  | { kind: 'template'; to: string; body: string; name: string; lang: string; params: string[]; payloads: string[] }
+  | { kind: 'image'; to: string; body: string; url: string }
 
 export class FakeWa implements Outbox {
   sent: Sent[] = []
   async text(to: string, body: string) { this.sent.push({ kind: 'text', to, body }) }
   async buttons(to: string, body: string, buttons: Button[]) { this.sent.push({ kind: 'buttons', to, body, buttons }) }
   async list(to: string, body: string, label: string, sections: ListSection[]) { this.sent.push({ kind: 'list', to, body, label, sections }) }
+  async template(to: string, name: string, lang: string, params: string[], payloads: string[]) {
+    this.sent.push({ kind: 'template', to, body: params.join(' · '), name, lang, params, payloads })
+  }
+  async image(to: string, url: string, caption: string) { this.sent.push({ kind: 'image', to, body: caption, url }) }
   /** Messages sent since the last call. */
   drain(): Sent[] { const out = this.sent; this.sent = []; return out }
 }
@@ -34,6 +43,12 @@ export const SVC_NOVIA: Service = { id: 's-novia', slug: 'maquillaje_novia', nam
 
 export const PRO_ANA: ProRef = { id: 'p-ana', slug: 'ana-r', displayName: 'Ana Rodríguez', zoneId: 'z-naco' }
 export const PRO_BEA: ProRef = { id: 'p-bea', slug: 'bea-p', displayName: 'Bea Pérez', zoneId: 'z-naco' }
+export const PRO_CARLA: ProRef = { id: 'p-carla', slug: 'carla-g', displayName: 'Carla Gómez', zoneId: 'z-naco' }
+
+/** wa_id (digits) of each pro; pros.phone keeps the "+". */
+export const WA_ANA = '18090000101'
+export const WA_BEA = '18090000102'
+export const WA_CARLA = '18090000103'
 
 /** 10:00 am in Santo Domingo on 22 dec 2026. */
 export const NOW = new Date('2026-12-22T14:00:00Z')
@@ -47,27 +62,54 @@ export function sd(date: string, hhmm: string): string {
 }
 
 type Start = { iso: string; pros: string[] }
+type Req = Omit<NewRequest, 'status'> & {
+  id: string; status: string; createdAt: string
+  dispatchStartedAt: string | null; updateSentAt: string | null; altSentAt: string | null; paused: boolean
+}
+type Offer = { id: string; requestId: string; proId: string; rank: number; sentAt: string; expiresAt: string; response: string | null; slotAt: string }
+type Job = { id: string; requestId: string; proId: string; offerId: string; status: string; scheduledAt: string; durationMin: number; cancelledBy: string | null }
+type BlockRow = Block & { id: string; proId: string }
 
-export class FakeDb implements ClientDb {
-  settingsRows: Record<string, unknown> = { consent_version: '2026-12-v1', terms_url: '', catalog_min_pros: 3 }
+const YES = /^\s*(si|sí|s|ok|oka|okey|dale|voy|va|claro|de una|listo|acepto)\s*[!.]*\s*$/i
+const NO = /^\s*(no|nel|no puedo|no voy|paso|nop|no gracias)\s*[!.]*\s*$/i
+const strip = (s: string) => s.replace(/[ÁÉÍÓÚáéíóú]/g, (c) => 'AEIOUaeiou'['ÁÉÍÓÚáéíóú'.indexOf(c)])
+
+export class FakeDb implements ClientDb, DispatchDb, ProDb {
+  /** The clock the dispatch functions use (the SQL uses now()). */
+  clock: () => Date = () => NOW
+  settingsRows: Record<string, unknown> = {
+    consent_version: '2026-12-v1', terms_url: '', catalog_min_pros: 3,
+    offer_ttl_min: 5, dispatch_update_min: 10, dispatch_alt_min: 20, dispatch_escalate_min: 30, late_cancel_hours: 2,
+  }
   clients = new Map<string, Client>() // by waId
   sessions = new Map<string, Session>()
   categories: Category[] = [CAT_UNAS, CAT_MAQ]
   services: Service[] = [SVC_MANICURE, SVC_MANIPEDI, SVC_NOVIA]
   zoneRows: Zone[] = [ZONE_NACO, ZONE_PIANTINI, ZONE_STI]
   addressRows: Address[] = []
-  pros: ProRef[] = [PRO_ANA, PRO_BEA]
-  proServices: Record<string, string[]> = { 'p-ana': ['s-mani', 's-manipedi'], 'p-bea': ['s-mani'] }
-  /** zoneId → serviceId → date → starts */
+  pros: ProRef[] = [PRO_ANA, PRO_BEA, PRO_CARLA]
+  proInfo: Record<string, { phone: string; status: string; photo: string | null }> = {
+    'p-ana': { phone: `+${WA_ANA}`, status: 'verificada', photo: 'https://x/ana.jpg' },
+    'p-bea': { phone: `+${WA_BEA}`, status: 'verificada', photo: null },
+    'p-carla': { phone: `+${WA_CARLA}`, status: 'pendiente', photo: null },
+  }
+  proServices: Record<string, string[]> = { 'p-ana': ['s-mani', 's-manipedi'], 'p-bea': ['s-mani'], 'p-carla': ['s-mani'] }
+  /** zoneId → serviceId → date → starts (the grid the client sees) */
   starts: Record<string, Record<string, Record<string, Start[]>>> = {}
   /** zoneId → serviceId → verified pros offering it */
   offer: Record<string, Record<string, number>> = { 'z-naco': { 's-mani': 2, 's-manipedi': 1, 's-novia': 0 } }
   catalog: Record<string, boolean> = { 'z-naco:s-mani': true }
-  requests: (Omit<NewRequest, 'status'> & { id: string; status: string })[] = []
+  requests: Req[] = []
+  offers: Offer[] = []
+  jobs: Job[] = []
+  blocks: BlockRow[] = []
   private seq = 0
 
   id(prefix: string) { return `${prefix}-${++this.seq}` }
+  private now() { return this.clock() }
+  private nowIso() { return this.now().toISOString() }
 
+  // ClientDb ------------------------------------------------------------------------------------
   async settings() { return this.settingsRows }
   async findClientByWa(waId: string) { return this.clients.get(waId) ?? null }
   async createClient(waId: string, firstName: string, consentVersion: string) {
@@ -109,7 +151,7 @@ export class FakeDb implements ClientDb {
   }
   async createRequest(r: NewRequest) {
     const id = this.id('req')
-    this.requests.push({ ...r, id })
+    this.requests.push({ ...r, id, createdAt: this.nowIso(), dispatchStartedAt: null, updateSentAt: null, altSentAt: null, paused: false })
     return id
   }
   async openRequest(clientId: string): Promise<OpenRequest | null> {
@@ -123,8 +165,171 @@ export class FakeDb implements ClientDb {
     r.status = 'cancelada'
     return true
   }
+  async activeJob(clientId: string) {
+    const live = this.jobs
+      .filter((j) => ['aceptado', 'activo', 'esperando_cliente'].includes(j.status) && this.req(j.requestId).clientId === clientId)
+      .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt))
+    return live.length ? this.card(live[0]) : null
+  }
+  async cancelJobByClient(jobId: string) {
+    const j = this.jobs.find((x) => x.id === jobId && (x.status === 'aceptado' || x.status === 'activo'))
+    if (!j) return null
+    j.status = 'cancelado'; j.cancelledBy = 'cliente'
+    this.req(j.requestId).status = 'cancelada'
+    const hours = Number(this.settingsRows.late_cancel_hours ?? 2)
+    const late = new Date(j.scheduledAt).getTime() - this.now().getTime() < hours * 3600_000
+    return { late, proPhone: this.proInfo[j.proId].phone, scheduledAt: j.scheduledAt }
+  }
 
-  /** Puts bookable starts for Naco/manicure tomorrow 9:00–5:00 pm, Ana until 1:00 pm, Bea all day. */
+  // DispatchDb ----------------------------------------------------------------------------------
+  async expireOffers() {
+    const t = this.now().getTime()
+    for (const o of this.offers) if (o.response === null && new Date(o.expiresAt).getTime() <= t) o.response = 'sin_respuesta'
+  }
+  async pending(requestId?: string): Promise<PendingRequest[]> {
+    return this.requests
+      .filter((r) => (r.status === 'abierta' || r.status === 'despachando') && r.requestedAt && (!requestId || r.id === requestId))
+      .map((r) => {
+        const svc = this.services.find((s) => s.id === r.serviceId)!
+        const zone = this.zoneRows.find((z) => z.id === r.zoneId)!
+        const [wa, client] = [...this.clients.entries()].find(([, c]) => c.id === r.clientId) ?? [null, null]
+        const pref = this.pros.find((p) => p.id === r.preferredProId)
+        return {
+          id: r.id, status: r.status, createdAt: r.createdAt,
+          clientId: r.clientId, clientWa: wa, clientName: client?.firstName ?? '',
+          serviceId: svc.id, serviceName: svc.name, price: svc.price, durationMin: svc.durationMin,
+          zoneId: zone.id, zoneName: zone.name, zoneSlug: zone.slug,
+          addressLine: this.addressRows.find((a) => a.id === r.addressId)?.line ?? null, notes: r.notes,
+          requestedAt: r.requestedAt!,
+          preferredProId: r.preferredProId, preferredProName: pref?.displayName ?? null,
+          dispatchStartedAt: r.dispatchStartedAt, updateSentAt: r.updateSentAt, altSentAt: r.altSentAt, paused: r.paused,
+          offersSent: this.offers.filter((o) => o.requestId === r.id && o.slotAt === r.requestedAt).length,
+          offerPending: this.offers.some((o) => o.requestId === r.id && this.isPending(o)),
+        }
+      })
+  }
+  private isPending(o: Offer) { return o.response === null && new Date(o.expiresAt).getTime() > this.now().getTime() }
+  private req(id: string) { return this.requests.find((r) => r.id === id)! }
+  private free(proId: string, startIso: string, dur: number) {
+    const s = new Date(startIso).getTime(), e = s + dur * 60_000
+    const covered = this.blocks.some((b) => b.proId === proId && new Date(b.startsAt).getTime() <= s && new Date(b.endsAt).getTime() >= e)
+    const busy = this.jobs.some((j) => j.proId === proId && j.status !== 'cancelado' && new Date(j.scheduledAt).getTime() < e && new Date(j.scheduledAt).getTime() + j.durationMin * 60_000 > s)
+    return covered && !busy
+  }
+  /** Mirrors dispatch_candidates: verified, zone, service, block, no overlap, not asked for this request, nothing pending elsewhere. */
+  candidates(r: Req): ProRef[] {
+    const dur = this.services.find((s) => s.id === r.serviceId)!.durationMin
+    return this.pros
+      .filter((p) => this.proInfo[p.id].status === 'verificada' && p.zoneId === r.zoneId && (this.proServices[p.id] ?? []).includes(r.serviceId))
+      .filter((p) => this.free(p.id, r.requestedAt!, dur))
+      .filter((p) => !this.offers.some((o) => o.requestId === r.id && o.proId === p.id && o.slotAt === r.requestedAt))
+      .filter((p) => !this.offers.some((o) => o.proId === p.id && this.isPending(o)))
+      .sort((a, b) => Number(b.id === r.preferredProId) - Number(a.id === r.preferredProId))
+  }
+  async nextOffer(requestId: string): Promise<NewOffer | null> {
+    const r = this.req(requestId)
+    if (!(r.status === 'abierta' || r.status === 'despachando') || !r.requestedAt) return null
+    r.status = 'despachando'; r.dispatchStartedAt ??= this.nowIso()
+    if (r.paused || this.offers.some((o) => o.requestId === r.id && this.isPending(o))) return null
+    const [p] = this.candidates(r)
+    if (!p) return null
+    const ttl = Number(this.settingsRows.offer_ttl_min ?? 5)
+    const o: Offer = { id: this.id('off'), requestId: r.id, proId: p.id, rank: this.offers.filter((x) => x.requestId === r.id && x.slotAt === r.requestedAt).length + 1, sentAt: this.nowIso(), expiresAt: new Date(this.now().getTime() + ttl * 60_000).toISOString(), response: null, slotAt: r.requestedAt! }
+    this.offers.push(o)
+    return { offerId: o.id, proId: p.id, proPhone: this.proInfo[p.id].phone, proName: p.displayName, rank: o.rank, expiresAt: o.expiresAt }
+  }
+  async alternatives(requestId: string) {
+    const r = this.req(requestId)
+    const t = new Date(r.requestedAt!).getTime()
+    return Object.values(this.starts[r.zoneId]?.[r.serviceId] ?? {})
+      .flat()
+      .map((s) => s.iso)
+      .filter((iso) => iso !== r.requestedAt)
+      .sort((a, b) => Math.abs(new Date(a).getTime() - t) - Math.abs(new Date(b).getTime() - t))
+      .slice(0, 6)
+  }
+  async markUpdateSent(id: string) { this.req(id).updateSentAt = this.nowIso() }
+  async markAltSent(id: string) { this.req(id).altSentAt = this.nowIso() }
+  async setPaused(id: string, paused: boolean) { this.req(id).paused = paused }
+  async dropPreferredPro(id: string) { this.req(id).preferredProId = null }
+  async reschedule(id: string, requestedAt: string) {
+    Object.assign(this.req(id), { requestedAt, preferredProId: null, status: 'abierta', dispatchStartedAt: null, updateSentAt: null, altSentAt: null, paused: false })
+  }
+  async closeWithoutOffer(id: string) { Object.assign(this.req(id), { status: 'sin_oferta', paused: false }) }
+  async proReply(proId: string, text: string): Promise<ProReply> {
+    const none: ProReply = { outcome: 'none', offerId: null, requestId: null, jobId: null }
+    const o = [...this.offers].reverse().find((x) => x.proId === proId && this.isPending(x))
+    if (!o) return none
+    const t = strip(text)
+    const out = (outcome: ProReply['outcome'], jobId: string | null = null): ProReply => ({ outcome, offerId: o.id, requestId: o.requestId, jobId })
+    if (YES.test(t)) o.response = 'si'
+    else if (NO.test(t)) { o.response = 'no'; return out('no') }
+    else return out('invalida')
+    const r = this.req(o.requestId)
+    if (!(r.status === 'abierta' || r.status === 'despachando')) return out('request_closed')
+    const dur = this.services.find((s) => s.id === r.serviceId)!.durationMin
+    const s = new Date(r.requestedAt!).getTime(), e = s + dur * 60_000
+    if (this.jobs.some((j) => j.proId === proId && j.status !== 'cancelado' && new Date(j.scheduledAt).getTime() < e && new Date(j.scheduledAt).getTime() + j.durationMin * 60_000 > s)) return out('overlap')
+    const j: Job = { id: this.id('job'), requestId: r.id, proId, offerId: o.id, status: 'aceptado', scheduledAt: r.requestedAt!, durationMin: dur, cancelledBy: null }
+    this.jobs.push(j)
+    r.status = 'asignada'; r.paused = false
+    for (const x of this.offers) if (x.requestId === r.id && x.id !== o.id && x.response === null) x.response = 'sin_respuesta'
+    return out('job', j.id)
+  }
+  async jobCard(jobId: string) {
+    const j = this.jobs.find((x) => x.id === jobId)
+    return j ? this.card(j) : null
+  }
+  private card(j: Job): JobCard {
+    const r = this.req(j.requestId)
+    const svc = this.services.find((s) => s.id === r.serviceId)!
+    const pro = this.pros.find((p) => p.id === j.proId)!
+    const info = this.proInfo[j.proId]
+    const [wa, client] = [...this.clients.entries()].find(([, c]) => c.id === r.clientId) ?? [null, null]
+    return {
+      jobId: j.id, status: j.status, scheduledAt: j.scheduledAt, durationMin: j.durationMin,
+      requestId: r.id, serviceName: svc.name, price: svc.price, notes: r.notes,
+      proId: pro.id, proPhone: info.phone, proName: pro.displayName, proPhotoUrl: info.photo, proRating: null, proRatingCount: 0, proJobsClosed: 0,
+      clientId: r.clientId, clientWa: wa, clientName: client?.firstName ?? '',
+      addressLine: this.addressRows.find((a) => a.id === r.addressId)?.line ?? null,
+      zoneName: this.zoneRows.find((z) => z.id === r.zoneId)?.name ?? '',
+    }
+  }
+  async setClientSession(waId: string, _clientId: string, state: string, context: Record<string, unknown>) {
+    this.sessions.set(waId, { state, context: { ...context } })
+  }
+
+  // ProDb ---------------------------------------------------------------------------------------
+  async proByWa(waId: string): Promise<ProInfo | null> {
+    const phone = waId.startsWith('+') ? waId : `+${waId}`
+    const id = Object.keys(this.proInfo).find((k) => this.proInfo[k].phone === phone)
+    if (!id) return null
+    const p = this.pros.find((x) => x.id === id)!
+    return { id, phone, displayName: p.displayName, status: this.proInfo[id].status }
+  }
+  async setAvailability(proId: string, startsAt: string, endsAt: string): Promise<Block> {
+    const s = new Date(startsAt).getTime(), e = new Date(endsAt).getTime()
+    const overlapping = this.blocks.filter((b) => b.proId === proId && new Date(b.startsAt).getTime() < e && new Date(b.endsAt).getTime() > s)
+    const merged: BlockRow = {
+      id: this.id('blk'), proId,
+      startsAt: new Date(Math.min(s, ...overlapping.map((b) => new Date(b.startsAt).getTime()))).toISOString(),
+      endsAt: new Date(Math.max(e, ...overlapping.map((b) => new Date(b.endsAt).getTime()))).toISOString(),
+    }
+    this.blocks = this.blocks.filter((b) => !overlapping.includes(b)).concat(merged)
+    return { startsAt: merged.startsAt, endsAt: merged.endsAt }
+  }
+  async clearAvailability(proId: string, date: string) {
+    const before = this.blocks.length
+    this.blocks = this.blocks.filter((b) => !(b.proId === proId && sdDate(b.startsAt) === date))
+    return before - this.blocks.length
+  }
+  async availability(proId: string, fromIso: string): Promise<Block[]> {
+    return this.blocks.filter((b) => b.proId === proId && b.endsAt > fromIso).sort((a, b) => a.startsAt.localeCompare(b.startsAt)).map((b) => ({ startsAt: b.startsAt, endsAt: b.endsAt }))
+  }
+
+  // Seeds ---------------------------------------------------------------------------------------
+
+  /** Bookable starts for Naco/manicure tomorrow 9:00–5:00 pm (Ana until 1:00 pm, Bea all day) and the matching blocks. */
   seedNacoTomorrow() {
     const list: Start[] = []
     for (let h = 9; h <= 17; h++) {
@@ -136,19 +341,37 @@ export class FakeDb implements ClientDb {
       }
     }
     this.starts = { 'z-naco': { 's-mani': { [TOMORROW]: list } } }
+    this.blocks = [
+      { id: 'blk-ana', proId: 'p-ana', startsAt: sd(TOMORROW, '09:00'), endsAt: sd(TOMORROW, '13:30') },
+      { id: 'blk-bea', proId: 'p-bea', startsAt: sd(TOMORROW, '09:00'), endsAt: sd(TOMORROW, '18:00') },
+    ]
   }
+
+  /** A registered client with consent, so tests can skip the welcome. */
+  seedClient(waId: string, firstName = 'Laura'): Client {
+    const c: Client = { id: `cli-${waId.slice(-4)}`, firstName, consentAt: '2026-12-v1@2026-12-01T00:00:00Z' }
+    this.clients.set(waId, c)
+    return c
+  }
+}
+
+/** Santo Domingo calendar date of an ISO instant (fixed UTC-4). */
+export function sdDate(iso: string): string {
+  return new Date(new Date(iso).getTime() - 4 * 3600_000).toISOString().slice(0, 10)
 }
 
 // Driver ----------------------------------------------------------------------------------------
 
 export class Conversation {
-  db = new FakeDb()
-  wa = new FakeWa()
+  db: FakeDb
+  wa: FakeWa
   deps: BotDeps
   private n = 0
 
   constructor(readonly from = '18090005555', extra: Partial<BotDeps> = {}) {
-    this.deps = { db: this.db, wa: this.wa, now: () => NOW, ...extra }
+    this.db = (extra.db as FakeDb | undefined) ?? new FakeDb()
+    this.wa = (extra.wa as FakeWa | undefined) ?? new FakeWa()
+    this.deps = { now: () => NOW, ...extra, db: this.db, wa: this.wa }
   }
 
   private async deliver(m: Partial<Incoming>): Promise<Sent[]> {

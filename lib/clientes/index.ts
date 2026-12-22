@@ -3,6 +3,7 @@
 import { sendButtons, sendList, sendMessage, type Incoming } from '../whatsapp'
 import { env } from '../env'
 import { supabaseClientDb } from './db'
+import { dispatcher } from '../despacho'
 import { handleClientMessage, type BotDeps } from './bot'
 
 export { handleClientMessage, parseEntryHint } from './bot'
@@ -23,6 +24,8 @@ export function productionDeps(): BotDeps {
     catalogBaseUrl: env.catalogBaseUrl(),
     // The team gets its alerts on the pros line: that number is already in their phones.
     alertTeam: team ? (text) => sendMessage(team, text, 'pros') : undefined,
+    dispatch: dispatcher(),
+    notifyPro: (to, text) => sendMessage(to, text, 'pros'),
   }
 }
 

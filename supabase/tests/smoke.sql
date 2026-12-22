@@ -1,6 +1,7 @@
--- Smoke test for the booking model (0020/0021): three fictitious verified pros, availability blocks, bookable starts,
--- catalog order, dispatch, overlap protection, relay routing, demand without offer and WhatsApp identities. Runs inside a transaction and rolls back,
--- so the catalog fingerprint printed by run_local.sh is unaffected.
+-- Smoke test for the booking model (0020/0021/0022): three fictitious verified pros, availability blocks, bookable starts,
+-- catalog order, dispatch (offers, sí/no, races, client cancellation), overlap protection, relay routing, demand without
+-- offer and WhatsApp identities. Runs inside a transaction and rolls back, so the catalog fingerprint printed by
+-- run_local.sh is unaffected.
 begin;
 
 -- Pin "now" so expectations are deterministic: tomorrow at 10:00 Santo Domingo.
@@ -165,6 +166,125 @@ do $$ begin
   assert (select free_pros from available_starts('21053102-d6ed-428c-a567-1f73eac07130', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688', (select v from t where k = 'd1')::date) where starts_at = pg_temp.sd('10:00')) = 2, 'Bea free again';
 end $$;
 
+-- dispatch functions (0022) -------------------------------------------------------------------------------
+-- request 1 is open again at 10:00 with Bea already asked; request 2 (Laura, 10:30) is open with Bea asked too.
+do $$
+declare o record; rp record;
+begin
+  assert (select count(*) from dispatch_pending()) = 2, 'two open requests with a time';
+  assert (select client_wa from dispatch_pending('bbbbbbbb-0000-0000-0000-000000000001')) = '18090000301', 'pending row carries the client wa_id';
+  assert (select offers_sent from dispatch_pending('bbbbbbbb-0000-0000-0000-000000000001')) = 1, 'one offer already sent';
+
+  select * into o from dispatch_next_offer('bbbbbbbb-0000-0000-0000-000000000001');
+  assert o.pro_id = '11111111-1111-1111-1111-111111111111', 'next offer goes to Ana (Bea was already asked)';
+  assert o.rank = 2, 'second offer for this request';
+  assert o.pro_phone = '+18090000101', 'offer row carries her phone';
+  assert (select status from requests where id = 'bbbbbbbb-0000-0000-0000-000000000001') = 'despachando', 'request now despachando';
+  assert (select dispatch_started_at from requests where id = 'bbbbbbbb-0000-0000-0000-000000000001') is not null, 'dispatch start stamped';
+  assert (select offer_pending from dispatch_pending('bbbbbbbb-0000-0000-0000-000000000001')), 'offer pending';
+  assert not exists (select 1 from dispatch_next_offer('bbbbbbbb-0000-0000-0000-000000000001')), 'no second offer while one is pending';
+  assert (select count(*) from dispatch_candidates('bbbbbbbb-0000-0000-0000-000000000002')) = 0, 'a pro with a pending offer is skipped for other requests';
+
+  select * into rp from pro_offer_reply('11111111-1111-1111-1111-111111111111', 'a qué hora es?');
+  assert rp.outcome = 'invalida', 'free text is bounced';
+  assert (select response from dispatch_offers where id = o.offer_id) is null, 'offer still pending after invalid text';
+  select * into rp from pro_offer_reply('33333333-3333-3333-3333-333333333333', 'si');
+  assert rp.outcome = 'none', 'pro without pending offer → none';
+
+  select * into rp from pro_offer_reply('11111111-1111-1111-1111-111111111111', 'Voy');
+  assert rp.outcome = 'job' and rp.job_id is not null, 'sí creates the job';
+  assert (select status from requests where id = 'bbbbbbbb-0000-0000-0000-000000000001') = 'asignada', 'request assigned by the trigger';
+  assert (select pro_name from job_card(rp.job_id)) = 'Ana Rodríguez', 'job card by job';
+  assert (select job_id from job_card(null, 'aaaaaaaa-0000-0000-0000-000000000001')) = rp.job_id, 'job card by client';
+  assert (select scheduled_at from job_card(rp.job_id)) = pg_temp.sd('10:00'), 'card shows the start';
+  assert (select count(*) from dispatch_pending()) = 1, 'only Laura''s request is still open';
+  assert not exists (select 1 from dispatch_next_offer('bbbbbbbb-0000-0000-0000-000000000002')), 'nobody left for 10:30 (Ana busy, Bea asked)';
+end $$;
+
+-- race: Ana says sí to a 10:30 offer while she already holds 10:00–11:00 ---------------------------------------
+insert into dispatch_offers (id, request_id, pro_id, rank, expires_at) values
+  ('cccccccc-0000-0000-0000-000000000003', 'bbbbbbbb-0000-0000-0000-000000000002', '11111111-1111-1111-1111-111111111111', 2, now() + interval '5 min');
+do $$
+declare rp record;
+begin
+  select * into rp from pro_offer_reply('11111111-1111-1111-1111-111111111111', 'ok');
+  assert rp.outcome = 'overlap', 'sí on an overlapping slot is reported, not raised';
+  assert (select response from dispatch_offers where id = 'cccccccc-0000-0000-0000-000000000003') = 'si', 'her answer is kept';
+  assert (select status from requests where id = 'bbbbbbbb-0000-0000-0000-000000000002') in ('abierta', 'despachando'), 'request still open';
+end $$;
+
+-- request closed before the pro answers ------------------------------------------------------------------------
+insert into dispatch_offers (id, request_id, pro_id, rank, expires_at) values
+  ('cccccccc-0000-0000-0000-000000000004', 'bbbbbbbb-0000-0000-0000-000000000002', '33333333-3333-3333-3333-333333333333', 3, now() + interval '5 min');
+update requests set status = 'cancelada' where id = 'bbbbbbbb-0000-0000-0000-000000000002';
+do $$
+declare rp record;
+begin
+  select * into rp from pro_offer_reply('33333333-3333-3333-3333-333333333333', 'dale');
+  assert rp.outcome = 'request_closed', 'sí on a cancelled request → request_closed';
+end $$;
+
+-- no → next; availability declared from the chat ----------------------------------------------------------------
+insert into requests (id, client_id, service_id, zone_id, address_id, requested_at) values
+  ('bbbbbbbb-0000-0000-0000-000000000003', 'aaaaaaaa-0000-0000-0000-000000000002', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688',
+   '21053102-d6ed-428c-a567-1f73eac07130', 'aaaaaaaa-0000-0000-0000-000000000012', pg_temp.sd('14:00'));
+do $$
+declare o record; rp record; b availability_blocks%rowtype;
+begin
+  select * into o from dispatch_next_offer('bbbbbbbb-0000-0000-0000-000000000003');
+  assert o.pro_id = '22222222-2222-2222-2222-222222222222', 'at 14:00 only Bea has a block';
+  select * into rp from pro_offer_reply('22222222-2222-2222-2222-222222222222', 'no puedo');
+  assert rp.outcome = 'no', 'no is recorded';
+  assert not exists (select 1 from dispatch_next_offer('bbbbbbbb-0000-0000-0000-000000000003')), 'nobody else at 14:00';
+
+  -- the client moves to 15:00: Bea (asked for 14:00) can be asked again
+  update requests set requested_at = pg_temp.sd('15:00'), status = 'abierta', dispatch_started_at = null where id = 'bbbbbbbb-0000-0000-0000-000000000003';
+  select * into o from dispatch_next_offer('bbbbbbbb-0000-0000-0000-000000000003');
+  assert o.pro_id = '22222222-2222-2222-2222-222222222222' and o.rank = 1, 'after a reschedule the same pro is asked again, rank restarts';
+  assert (select offers_sent from dispatch_pending('bbbbbbbb-0000-0000-0000-000000000003')) = 1, 'offers_sent counts the current start only';
+  perform pro_offer_reply('22222222-2222-2222-2222-222222222222', 'no');
+  update requests set requested_at = pg_temp.sd('14:00') where id = 'bbbbbbbb-0000-0000-0000-000000000003';
+
+  b := set_availability('33333333-3333-3333-3333-333333333333', pg_temp.sd('14:00'), pg_temp.sd('16:00'));
+  b := set_availability('33333333-3333-3333-3333-333333333333', pg_temp.sd('15:00'), pg_temp.sd('18:00'));
+  assert (select count(*) from availability_blocks where pro_id = '33333333-3333-3333-3333-333333333333') = 1, 'overlapping blocks merge';
+  assert b.starts_at = pg_temp.sd('14:00') and b.ends_at = pg_temp.sd('18:00'), 'merged block spans 14–18';
+
+  select * into o from dispatch_next_offer('bbbbbbbb-0000-0000-0000-000000000003');
+  assert o.pro_id = '33333333-3333-3333-3333-333333333333', 'Carla becomes the candidate once she declares the block';
+  assert clear_availability('33333333-3333-3333-3333-333333333333', (select v from t where k = 'd1')::date) = 1, 'day cleared';
+end $$;
+
+-- client cancels her confirmed appointment (§2.11) ---------------------------------------------------------------
+do $$
+declare c record; j uuid;
+begin
+  select job_id into j from job_card(null, 'aaaaaaaa-0000-0000-0000-000000000001');
+  select * into c from cancel_job_by_client(j);
+  assert c.late = false, 'tomorrow is not a late cancellation';
+  assert c.pro_phone = '+18090000101', 'pro to notify';
+  assert (select status from jobs where id = j) = 'cancelado', 'job cancelled';
+  assert (select status from requests where id = 'bbbbbbbb-0000-0000-0000-000000000001') = 'cancelada', 'request closed, not reopened';
+  assert (select actor from job_events where job_id = j and to_status = 'cancelado') = 'cliente', 'event attributed to the client';
+  assert not exists (select 1 from cancel_job_by_client(j)), 'second cancel is a no-op';
+end $$;
+
+-- late cancellation: an appointment one hour from now ----------------------------------------------------------------
+insert into requests (id, client_id, service_id, zone_id, address_id, requested_at) values
+  ('bbbbbbbb-0000-0000-0000-000000000004', 'aaaaaaaa-0000-0000-0000-000000000002', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688',
+   '21053102-d6ed-428c-a567-1f73eac07130', 'aaaaaaaa-0000-0000-0000-000000000012', now() + interval '1 hour');
+insert into dispatch_offers (id, request_id, pro_id, rank, expires_at, response, responded_at) values
+  ('cccccccc-0000-0000-0000-000000000005', 'bbbbbbbb-0000-0000-0000-000000000004', '22222222-2222-2222-2222-222222222222', 1, now() + interval '5 min', 'si', now());
+insert into jobs (id, request_id, pro_id, offer_id) values
+  ('dddddddd-0000-0000-0000-000000000004', 'bbbbbbbb-0000-0000-0000-000000000004', '22222222-2222-2222-2222-222222222222', 'cccccccc-0000-0000-0000-000000000005');
+do $$
+declare c record;
+begin
+  select * into c from cancel_job_by_client('dddddddd-0000-0000-0000-000000000004');
+  assert c.late, 'one hour ahead is late';
+  assert (select note from job_events where job_id = 'dddddddd-0000-0000-0000-000000000004' and to_status = 'cancelado') = 'cancelación tardía', 'late note recorded';
+end $$;
+
 -- demand without offer: no address, no time, but zone + service (bot step 2.4) ----------------------------
 insert into requests (client_id, service_id, zone_id, status, notify_when_open, source_ref) values
   ('aaaaaaaa-0000-0000-0000-000000000002', 'e2adf9a8-43a4-4fd7-bfe0-c11006c4d688', '15051504-b1fb-4f7d-8717-997b4f4142d6', 'sin_oferta', true, 'ig');
@@ -180,5 +300,5 @@ end $$;
 insert into pro_payout_accounts (pro_id, bank, account_type, account_number, holder_name)
   values ('22222222-2222-2222-2222-222222222222', 'Banreservas', 'ahorros', '0000000000', 'Beatriz Pérez');
 
-select 'smoke 0020/0021: all assertions passed' as result;
+select 'smoke 0020/0021/0022: all assertions passed' as result;
 rollback;

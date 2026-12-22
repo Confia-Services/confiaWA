@@ -2,6 +2,9 @@
 // without a database. The real implementation uses the service-role client and the SQL helpers of 0020/0021.
 
 import { supabase } from '../supabase'
+import { fetchJobCard, type JobCard } from '../despacho/db'
+
+export type { JobCard }
 
 export type Category = { id: string; slug: string; name: string }
 export type Service = {
@@ -59,6 +62,10 @@ export interface ClientDb {
   createRequest(r: NewRequest): Promise<string>
   openRequest(clientId: string): Promise<OpenRequest | null>
   cancelRequest(requestId: string): Promise<boolean>
+  /** The client's next confirmed appointment (aceptado / activo / esperando_cliente), if any. */
+  activeJob(clientId: string): Promise<JobCard | null>
+  /** §2.11: cancels on the client's behalf. Null when the job was not cancellable any more. */
+  cancelJobByClient(jobId: string): Promise<{ late: boolean; proPhone: string; scheduledAt: string } | null>
 }
 
 // ---------------------------------------------------------------------------
@@ -327,5 +334,14 @@ export const supabaseClientDb: ClientDb = {
       .select('id')
     if (error) fail('cancelRequest', error)
     return (data?.length ?? 0) > 0
+  },
+
+  activeJob: (clientId) => fetchJobCard({ clientId }),
+
+  async cancelJobByClient(jobId) {
+    const { data, error } = await supabase().rpc('cancel_job_by_client', { p_job: jobId })
+    if (error) fail('cancelJobByClient', error)
+    const r = (data as { late: boolean; pro_id: string; pro_phone: string; scheduled_at: string }[] | null)?.[0]
+    return r ? { late: r.late, proPhone: r.pro_phone, scheduledAt: new Date(r.scheduled_at).toISOString() } : null
   },
 }

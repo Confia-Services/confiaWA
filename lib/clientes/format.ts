@@ -79,3 +79,13 @@ export function publicName(displayName: string | null | undefined): string {
   if (parts.length === 1) return parts[0]
   return `${parts[0]} ${parts[1].charAt(0)}.`
 }
+
+/** ISO instant for a local Santo Domingo date + "HH:MM". The DR has no daylight saving: fixed UTC-4. */
+export function localToIso(date: string, hhmm: string): string {
+  return new Date(`${date}T${hhmm.length === 4 ? '0' + hhmm : hhmm}:00-04:00`).toISOString()
+}
+
+/** Day of week (0 = Sunday) of a YYYY-MM-DD date. */
+export function dayOfWeek(date: string): number {
+  return new Date(`${date}T12:00:00Z`).getUTCDay()
+}

@@ -1,14 +1,16 @@
-// Client bot: registration and order (spec claude/confia-cliente-spec-v1.md §2.1–2.8, hito 3).
+// Client bot: registration, order and what the client sees during dispatch (spec claude/confia-cliente-spec-v1.md
+// §2.1–2.9 and §2.11; hitos 3–4).
 //
 // The flow is "ask for what is missing": `next()` looks at the session context and asks the first question that
 // has no answer yet (service → zone → address → path → day/hour → notes → summary). Editing a field only clears it
-// and calls next() again. Dispatch (§2.9) is not here: a request is written with status 'abierta' and the team
-// confirms by hand until hito 4.
+// and calls next() again. Dispatch itself lives in lib/despacho; this bot starts it when the order is placed and
+// answers the client while it runs (alternatives, preferred pro unavailable, confirmed appointment, cancellation).
 //
 // All I/O goes through `BotDeps` so the whole conversation can be exercised in tests without WhatsApp or Supabase.
 
 import type { Button, ListSection, Incoming } from '../whatsapp'
 import type { ClientDb, Service, SessionContext, Zone } from './db'
+import { DISPATCH_IDS } from '../despacho/dispatcher'
 import { addDays, capitalize, dateInTz, formatDayLong, formatDayShort, formatHour, formatPrice, formatWhen, normalize, publicName } from './format'
 
 // ---------------------------------------------------------------------------
@@ -27,8 +29,16 @@ export interface BotDeps {
   now(): Date
   /** Base URL of the catalog pages. Without it "Ver profesionales" is never offered (hito 6). */
   catalogBaseUrl?: string
-  /** Internal alert for each new request while dispatch is manual. */
+  /** Internal alerts: new requests, help requests, late cancellations. */
   alertTeam?(text: string): Promise<void>
+  /** Dispatch hooks (hito 4). Without them a request stays 'abierta' for the team to confirm by hand. */
+  dispatch?: {
+    start(requestId: string): Promise<void>
+    resume(requestId: string, opts?: { dropPreferred?: boolean }): Promise<void>
+    restart(requestId: string, requestedAt: string): Promise<void>
+  }
+  /** A message to a pro on the pros line (cancellation notice, §2.11). `to` is her wa_id (digits). */
+  notifyPro?(to: string, text: string): Promise<void>
 }
 
 // ---------------------------------------------------------------------------
@@ -52,6 +62,10 @@ export const S = {
   cambiar: 'pedido.cambiar',
   despacho: 'despacho',
   despachoCancelar: 'despacho.cancelar',
+  despachoAlternativas: 'despacho.alternativas', // set by the dispatcher (§2.9)
+  despachoPreferida: 'despacho.preferida',       // set by the dispatcher (§2.9)
+  cita: 'cita',                                  // set by the dispatcher on confirmation
+  citaCancelar: 'cita.cancelar',
   idle: 'idle',
 } as const
 
@@ -85,6 +99,7 @@ export type Ctx = {
   /** undefined = not asked; null = skipped. */
   notes?: string | null
   request_id?: string
+  job_id?: string
   menu?: MenuItem[]
 }
 
@@ -164,6 +179,17 @@ const MSG = {
   abandoned: 'Listo, lo dejamos aquí. Cuando quieras pedir, escríbeme.',
   chooseFromMenu: 'Elige una opción de la lista, por favor.',
   chooseButton: 'Toca uno de los botones, por favor.',
+  // dispatch (§2.9) and confirmed appointment (§2.11)
+  rescheduled: (when: string) => `Perfecto: buscamos profesional para ${when}. Te aviso en cuanto confirme.`,
+  searchingOther: 'Perfecto, buscamos otra profesional disponible para esa hora.',
+  catalogAfterNo: (url: string) => `Aquí puedes elegir otra profesional: ${url}\nToca «Pedir con…» y volvemos aquí con tu hora.`,
+  citaInfo: (pro: string, when: string) =>
+    `Tu cita con ${pro} es ${when}. Para cancelarla escribe *cancelar*; para hablar con nuestro equipo, *ayuda*; para pedir otra cita, *pedir*.`,
+  confirmCancelJob: (when: string, pro: string) => `¿Seguro que quieres cancelar tu cita de ${when} con ${pro}?`,
+  jobCancelled: 'Cita cancelada. Cuando quieras, pides otra.',
+  jobKept: 'Perfecto, tu cita sigue en pie.',
+  helpRequested: 'Nuestro equipo te escribe en breve.',
+  proCancelNotice: (when: string) => `La cita de ${when} fue cancelada por la clienta.`,
 }
 
 const BTN = {
@@ -668,6 +694,7 @@ async function placeOrder(f: Flow) {
       `Nuevo pedido: ${c.service_name} · ${when} · ${c.zone_name}${who}\n${c.first_name} · ${c.address_line}${c.notes ? `\nNotas: ${c.notes}` : ''}\nrequest ${id}`,
     )
   }
+  if (f.deps.dispatch) await f.deps.dispatch.start(id)
 }
 
 async function onSummary(f: Flow) {
@@ -705,7 +732,11 @@ async function describeOpen(f: Flow): Promise<{ service: string; when: string | 
 async function onDispatch(f: Flow) {
   const open = await describeOpen(f)
   if (!open) {
-    // The request was resolved outside the bot (confirmed or cancelled by the team): start afresh.
+    // The request was resolved while she was quiet: confirmed (→ cita) or closed (→ start afresh).
+    if (await f.db.activeJob(f.ctx.client_id!)) {
+      await f.set(S.cita, { ...CLEAR_ORDER, request_id: undefined })
+      return onCita(f)
+    }
     await f.set(S.idle, { ...CLEAR_ORDER, request_id: undefined })
     return startOrder(f)
   }
@@ -727,6 +758,99 @@ async function onDispatchCancel(f: Flow) {
   }
   await f.set(S.despacho, { menu: [] })
   await f.say(MSG.keep)
+}
+
+async function cancelOpenRequest(f: Flow) {
+  const open = await f.db.openRequest(f.ctx.client_id!)
+  if (open) await f.db.cancelRequest(open.id)
+  await f.set(S.idle, { ...CLEAR_ORDER, request_id: undefined })
+  await f.say(MSG.cancelled)
+}
+
+/** The dispatcher offered other starts (§2.9): a row, "Mantener mi hora" or "Cancelar pedido". */
+async function onAlternatives(f: Flow) {
+  const id = f.choice()
+  const requestId = f.ctx.request_id
+  if (id === DISPATCH_IDS.altCancel || normalize(f.m.text) === 'cancelar') return cancelOpenRequest(f)
+  if (id === DISPATCH_IDS.altKeep) {
+    await f.set(S.despacho, { menu: [] })
+    await f.say(MSG.keep)
+    return
+  }
+  if (id?.startsWith(DISPATCH_IDS.altPrefix) && requestId) {
+    const iso = id.slice(DISPATCH_IDS.altPrefix.length)
+    await f.set(S.despacho, { menu: [] })
+    await f.say(MSG.rescheduled(formatWhen(iso, f.today)))
+    if (f.deps.dispatch) await f.deps.dispatch.restart(requestId, iso)
+    return
+  }
+  await f.say(MSG.chooseFromMenu)
+}
+
+/** Her preferred pro said no (§2.9): another pro, the catalog, or cancel. */
+async function onPreferred(f: Flow) {
+  const id = f.choice()
+  const requestId = f.ctx.request_id
+  if (id === DISPATCH_IDS.cancelYes || normalize(f.m.text) === 'cancelar') return cancelOpenRequest(f)
+  if (id === DISPATCH_IDS.prefAny && requestId) {
+    await f.set(S.despacho, { menu: [] })
+    await f.say(MSG.searchingOther)
+    if (f.deps.dispatch) await f.deps.dispatch.resume(requestId, { dropPreferred: true })
+    return
+  }
+  if (id === DISPATCH_IDS.prefCatalog && f.deps.catalogBaseUrl) {
+    const url = catalogUrl(f)
+    const open = await f.db.openRequest(f.ctx.client_id!)
+    if (open) await f.db.cancelRequest(open.id)
+    await f.set(S.idle, { ...CLEAR_ORDER, request_id: undefined })
+    await f.say(MSG.catalogAfterNo(url))
+    return
+  }
+  await f.say(MSG.chooseButton)
+}
+
+/** A confirmed appointment: info, `cancelar`, `ayuda`, or a new order with `pedir`. */
+async function onCita(f: Flow) {
+  const job = await f.db.activeJob(f.ctx.client_id!)
+  if (!job) {
+    await f.set(S.idle, { ...CLEAR_ORDER, job_id: undefined })
+    return startOrder(f)
+  }
+  const t = normalize(f.m.text)
+  const when = formatWhen(job.scheduledAt, f.today)
+  const pro = publicName(job.proName)
+  if (t === 'cancelar') {
+    await f.buttons(S.citaCancelar, MSG.confirmCancelJob(when, pro), [BTN.cancelYes, BTN.cancelNo], { job_id: job.jobId })
+    return
+  }
+  if (t === 'ayuda') {
+    if (f.deps.alertTeam) await f.deps.alertTeam(`Ayuda: ${f.ctx.first_name ?? ''} (wa ${f.wa}) · cita ${when} con ${pro}\njob ${job.jobId}`)
+    await f.say(MSG.helpRequested)
+    return
+  }
+  if (t === 'pedir' || t === 'otra cita' || t === 'nuevo pedido') {
+    await f.set(S.idle, { ...CLEAR_ORDER, job_id: undefined })
+    return startOrder(f)
+  }
+  await f.say(MSG.citaInfo(pro, when))
+}
+
+async function onCitaCancel(f: Flow) {
+  if (f.choice() === BTN.cancelYes.id) {
+    const job = await f.db.activeJob(f.ctx.client_id!)
+    if (job) {
+      const r = await f.db.cancelJobByClient(job.jobId)
+      if (r && f.deps.notifyPro) await f.deps.notifyPro(r.proPhone.replace(/^\+/, ''), MSG.proCancelNotice(formatWhen(r.scheduledAt, f.today)))
+      if (r?.late && f.deps.alertTeam) {
+        await f.deps.alertTeam(`Cancelación tardía: ${f.ctx.first_name ?? ''} · cita ${formatWhen(job.scheduledAt, f.today)} con ${publicName(job.proName)}\njob ${job.jobId}`)
+      }
+    }
+    await f.set(S.idle, { ...CLEAR_ORDER, job_id: undefined })
+    await f.say(MSG.jobCancelled)
+    return
+  }
+  await f.set(S.cita, { menu: [] })
+  await f.say(MSG.jobKept)
 }
 
 /** A known client starts (or restarts) an order: greeting, then the first missing question. */
@@ -769,6 +893,11 @@ export async function handleClientMessage(m: Incoming, deps: BotDeps): Promise<v
       await f.set(S.despacho, { request_id: open.id })
       return onDispatch(f)
     }
+    const job = await deps.db.activeJob(client.id)
+    if (job) {
+      await f.set(S.cita, { job_id: job.jobId })
+      return onCita(f)
+    }
     await f.set(S.idle)
     return startOrder(f)
   }
@@ -798,6 +927,10 @@ export async function handleClientMessage(m: Incoming, deps: BotDeps): Promise<v
     case S.cambiar: return onChange(f)
     case S.despacho: return onDispatch(f)
     case S.despachoCancelar: return onDispatchCancel(f)
+    case S.despachoAlternativas: return onAlternatives(f)
+    case S.despachoPreferida: return onPreferred(f)
+    case S.cita: return onCita(f)
+    case S.citaCancelar: return onCitaCancel(f)
     default:
       // Unknown state (e.g. from a future hito rolled back): start over without losing the client.
       await f.set(S.idle, {})
